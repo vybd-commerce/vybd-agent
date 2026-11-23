@@ -109,6 +109,28 @@ describe("share page", () => {
     expect(fb.counts).toEqual({ yes: 1, maybe: 0, no: 1 });
     expect(fb.priceAnswers).toEqual(["$5"]);
   });
+
+  it("rate limits feedback submissions per IP and per brand", async () => {
+    const brandA = await createBrand(ctx, { name: "RateLimitedBrandA" });
+    await createSharePage(ctx, brandA.id);
+    const brandB = await createBrand(ctx, { name: "RateLimitedBrandB" });
+    await createSharePage(ctx, brandB.id);
+
+    const testIp = "198.51.100.42";
+    // Submit up to limit (10)
+    for (let i = 0; i < 10; i++) {
+      await submitFeedback(brandA.slug, { wouldBuy: "yes" }, { ip: testIp });
+    }
+
+    // 11th should be rate-limited
+    await expect(submitFeedback(brandA.slug, { wouldBuy: "yes" }, { ip: testIp })).rejects.toThrow("Too many submissions");
+
+    // Different IP on brand A should still succeed
+    await expect(submitFeedback(brandA.slug, { wouldBuy: "yes" }, { ip: "198.51.100.43" })).resolves.not.toThrow();
+
+    // Same IP on brand B should still succeed
+    await expect(submitFeedback(brandB.slug, { wouldBuy: "yes" }, { ip: testIp })).resolves.not.toThrow();
+  });
 });
 
 describe("tool table", () => {

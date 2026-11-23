@@ -3,6 +3,7 @@ import { desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db, schema } from "@/db";
 import { BRIEF_FIELDS, type BriefFieldKey, type BriefFields } from "@/lib/brief";
+import { rateLimit } from "@/lib/rate-limit";
 import { appUrl } from "@/lib/stripe";
 import type { Ctx } from "./context";
 import { NotFoundError } from "./context";
@@ -56,6 +57,9 @@ export function hashIp(ip: string, brandId: string) {
   return createHash("sha256").update(`${process.env.AUTH_SECRET ?? "vybd"}:${brandId}:${ip}`).digest("hex").slice(0, 32);
 }
 
+export const FEEDBACK_RATE_LIMIT = 10;
+export const FEEDBACK_WINDOW_SEC = 3600;
+
 export async function submitFeedback(
   slug: string,
   input: z.infer<typeof feedbackInputSchema>,
@@ -63,6 +67,13 @@ export async function submitFeedback(
 ) {
   const brand = await getBrandBySlug(slug);
   if (!brand || !brand.sharePublished) throw new NotFoundError("Page not found");
+
+  const ipHash = who.ip ? hashIp(who.ip, brand.id) : null;
+  const limit = await rateLimit(`feedback:${brand.id}:${ipHash ?? "anon"}`, FEEDBACK_RATE_LIMIT, FEEDBACK_WINDOW_SEC);
+  if (!limit.ok) {
+    throw new Error("Too many submissions. Try again later.");
+  }
+
   const data = feedbackInputSchema.parse(input);
   const fromTeam = Boolean(who.userId && (brand.ownerId === who.userId || (await isMember(brand.id, who.userId))));
   await db.insert(schema.feedback).values({
@@ -71,7 +82,7 @@ export async function submitFeedback(
     priceAnswer: data.priceAnswer || null,
     comment: data.comment || null,
     email: data.email || null,
-    ipHash: who.ip ? hashIp(who.ip, brand.id) : null,
+    ipHash,
     fromTeam,
   });
   await emitBrandEvent(brand.id, { type: "feedback" });

@@ -11,6 +11,7 @@ import { createBrand, renameBrand, setShareSettings } from "@/lib/services/brand
 import { updateBrandBrief } from "@/lib/services/brief";
 import { createSharePage, feedbackInputSchema, submitFeedback } from "@/lib/services/feedback";
 import { acceptInvite, getOrCreateInvite, resetInvite } from "@/lib/services/invites";
+import { sanitizeNext } from "@/app/login/safe-next";
 import {
   acceptJob,
   applyProposedEdit,
@@ -56,7 +57,7 @@ async function rememberInvite(formData: FormData) {
 
 export async function signInWithEmail(formData: FormData) {
   const email = String(formData.get("email") ?? "").trim();
-  const next = String(formData.get("next") ?? "/");
+  const next = sanitizeNext(formData.get("next"));
   await rememberReferral(formData);
   await rememberInvite(formData);
   await signIn("email", { email, redirectTo: next });
@@ -65,13 +66,13 @@ export async function signInWithEmail(formData: FormData) {
 export async function signInWithGoogle(formData: FormData) {
   await rememberReferral(formData);
   await rememberInvite(formData);
-  await signIn("google", { redirectTo: String(formData.get("next") ?? "/") });
+  await signIn("google", { redirectTo: sanitizeNext(formData.get("next")) });
 }
 
 export async function signInWithGitHub(formData: FormData) {
   await rememberReferral(formData);
   await rememberInvite(formData);
-  await signIn("github", { redirectTo: String(formData.get("next") ?? "/") });
+  await signIn("github", { redirectTo: sanitizeNext(formData.get("next")) });
 }
 
 export async function signOutAction() {
