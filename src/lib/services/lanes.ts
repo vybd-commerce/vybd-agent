@@ -23,9 +23,40 @@ export async function createDefaultLanes(brandId: string) {
     .onConflictDoNothing();
 }
 
-/** Lanes with their tasks, in display order. Operators can read too. */
+type Stage = typeof schema.brandStage.enumValues[number];
+
+/** Lanes that need an owner at each stage. An unowned lane outside this list is still a gap once it has open tasks. */
+export const STAGE_LANES: Record<Stage, string[]> = {
+  brief: ["positioning", "product"],
+  validate: ["positioning", "research", "product"],
+  source: ["product", "sourcing"],
+  store: ["product", "sourcing"],
+  launch: ["product", "sourcing"],
+};
+
+/** An open task in an owned lane that nobody has ticked for this long counts as stalled. */
+export const STALLED_DAYS = 7;
+
+/**
+ * Mark the gaps on a brand's lanes: `needsOwner` on unowned lanes the stage needs (or that already have
+ * open tasks), and `stalled` on open tasks in owned lanes older than STALLED_DAYS. Web chat and MCP both read these.
+ */
+export function withGaps<T extends Pick<Lane, "key" | "ownerId"> & { tasks: Pick<LaneTask, "done" | "createdAt">[] }>(
+  stage: Stage,
+  lanes: T[],
+  now = new Date(),
+): (Omit<T, "tasks"> & { needsOwner: boolean; tasks: (T["tasks"][number] & { stalled: boolean })[] })[] {
+  const cutoff = now.getTime() - STALLED_DAYS * 86_400_000;
+  return lanes.map((lane) => ({
+    ...lane,
+    needsOwner: lane.ownerId === null && (STAGE_LANES[stage].includes(lane.key) || lane.tasks.some((t) => !t.done)),
+    tasks: lane.tasks.map((t) => ({ ...t, stalled: lane.ownerId !== null && !t.done && t.createdAt.getTime() < cutoff })),
+  }));
+}
+
+/** Lanes with their tasks and gaps (see withGaps), in display order. Operators can read too. */
 export async function listLanes(ctx: Ctx, brandId: string) {
-  await getBrand(ctx, brandId);
+  const brand = await getBrand(ctx, brandId);
   const lanes = await db.query.lanes.findMany({
     where: eq(schema.lanes.brandId, brandId),
     orderBy: asc(schema.lanes.position),
@@ -39,7 +70,10 @@ export async function listLanes(ctx: Ctx, brandId: string) {
         orderBy: [asc(schema.laneTasks.position), asc(schema.laneTasks.createdAt)],
       })
     : [];
-  return lanes.map((lane) => ({ ...lane, tasks: tasks.filter((t) => t.laneId === lane.id) }));
+  return withGaps(
+    brand.stage,
+    lanes.map((lane) => ({ ...lane, tasks: tasks.filter((t) => t.laneId === lane.id) })),
+  );
 }
 
 /** Load a lane in the requested brand, and check that the caller is on its team. */

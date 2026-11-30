@@ -9,6 +9,7 @@ import type { Ctx } from "@/lib/services/context";
 import { appendMessage, listMessages, type Message } from "@/lib/services/conversations";
 import { getFeedback } from "@/lib/services/feedback";
 import { listJobs, type JobView } from "@/lib/services/jobs";
+import { listLanes, STALLED_DAYS } from "@/lib/services/lanes";
 import { scoreFrom } from "@/lib/services/score";
 import { GATE_RESPONSES, GATE_YES, UNLOCK_SCORE } from "@/lib/score";
 import { jsonSchemaFor, runTool, TOOLS, toolsFor } from "@/lib/tools";
@@ -74,11 +75,17 @@ export function memberName(m: Pick<Member, "name" | "email">) {
   return m.name ?? m.email?.split("@")[0] ?? "Member";
 }
 
-async function brandState(ctx: Ctx, brandId: string, members: Member[]) {
-  const [brief, jobs, feedback] = await Promise.all([
+/**
+ * The <brand_state> block for one turn. `raised` holds the gap lists already flagged in this conversation
+ * (from earlier replies' attachments), so the "flag it once" rule is enforced here, not left to the model.
+ * Returns the block and, when it asks the agent to flag gaps, the key to record on this turn's reply.
+ */
+async function brandState(ctx: Ctx, brandId: string, members: Member[], raised: Set<string>) {
+  const [brief, jobs, feedback, lanes] = await Promise.all([
     getBrandBrief(ctx, brandId),
     listJobs(ctx, brandId),
     getFeedback(ctx, brandId),
+    listLanes(ctx, brandId),
   ]);
   const me = members.find((m) => m.userId === ctx.userId);
   const team =
@@ -105,7 +112,38 @@ async function brandState(ctx: Ctx, brandId: string, members: Member[]) {
   const fb = feedback.published
     ? `Share page live at ${feedback.url}: ${feedback.total} responses (yes ${feedback.counts.yes}, maybe ${feedback.counts.maybe}, no ${feedback.counts.no}).`
     : "Share page not published.";
-  return `<brand_state>
+  const shared = members.length > 1;
+  const owner = (id: string | null) => {
+    if (!id) return "unowned";
+    const m = members.find((x) => x.userId === id);
+    return m ? memberName(m) : "a former member";
+  };
+  const laneLines = lanes
+    .map((l) => {
+      const open = l.tasks.filter((t) => !t.done);
+      const shown = open.slice(0, 5).map((t) => `"${t.title}"${shared && t.stalled ? " (stalled)" : ""}`);
+      const more = open.length > shown.length ? `, +${open.length - shown.length} more` : "";
+      return `- ${l.title}: ${owner(l.ownerId)}${shared && l.needsOwner ? " (needs an owner)" : ""}. Open tasks: ${shown.length ? shown.join(", ") + more : "none"}`;
+    })
+    .join("\n");
+  // Lanes split work between people; a solo founder owns everything, so gaps only count on a shared brand.
+  const unowned = lanes.filter((l) => l.needsOwner).map((l) => l.title);
+  const stalled = lanes.flatMap((l) => l.tasks.filter((t) => t.stalled).map((t) => `"${t.title}" in ${l.title} (${owner(l.ownerId)})`));
+  const gaps = [
+    unowned.length && `nobody owns ${unowned.join(", ")}`,
+    stalled.length && `stalled over ${STALLED_DAYS} days: ${stalled.join("; ")}`,
+  ].filter(Boolean);
+  const gapKey = gaps.join(". ");
+  const flagNow = shared && gaps.length > 0 && !raised.has(gapKey);
+  // The instruction sits next to the data: weaker models follow it here and drop it when it's only in the system prompt.
+  const gapLine = !shared
+    ? "Gaps: not tracked for a solo founder."
+    : !gaps.length
+      ? "Gaps: none."
+      : flagNow
+        ? `Gaps: ${gapKey}. Not raised yet in this conversation: end your reply with one sentence about it (see Team gaps).`
+        : `Gaps: ${gapKey}. Already raised in this conversation: don't mention it again unless someone asks about lanes.`;
+  const text = `<brand_state>
 Brand: ${brief.name} (stage: ${brief.stage}, brief v${brief.version}, usable: ${brief.usable ? "yes" : "no"})
 ${fields}
 
@@ -116,8 +154,13 @@ ${fb}
 
 ${team}
 
+Lanes:
+${laneLines || "(none)"}
+${gapLine}
+
 ${scoreLine}
 </brand_state>`;
+  return { text, gapsRaised: flagNow ? gapKey : undefined };
 }
 
 /**
@@ -164,7 +207,10 @@ export async function runChatTurn(opts: {
 }) {
   const { ctx, brandId, conversationId, emit } = opts;
   const members = await listMembers(brandId);
-  const history = toHistory(await listMessages(ctx, conversationId), members);
+  const rows = await listMessages(ctx, conversationId);
+  const history = toHistory(rows, members);
+  const raised = new Set(rows.slice(-40).flatMap((m) => (m.attachments.gapsRaised ? [m.attachments.gapsRaised] : [])));
+  const state = await brandState(ctx, brandId, members, raised);
   const userMessage = await appendMessage(conversationId, { role: "user", content: opts.text, authorId: ctx.userId });
   emit({ type: "user_message", message: userMessage });
 
@@ -173,7 +219,7 @@ export async function runChatTurn(opts: {
     {
       role: "user",
       content: [
-        { type: "text", text: await brandState(ctx, brandId, members) },
+        { type: "text", text: state.text },
         { type: "text", text: opts.text },
       ],
     },
@@ -195,7 +241,7 @@ export async function runChatTurn(opts: {
     const or: ORMessage[] = [
       { role: "system", content: ORCHESTRATOR_SYSTEM },
       ...messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content as string })),
-      { role: "user", content: `${await brandState(ctx, brandId, members)}\n\n${opts.text}` },
+      { role: "user", content: `${state.text}\n\n${opts.text}` },
     ];
     for (let turn = 0; turn < 10; turn++) {
       const res = await streamCompletion({ messages: or, tools: OR_TOOLS, signal: opts.signal }, (delta) => {
@@ -325,6 +371,8 @@ export async function runChatTurn(opts: {
     if (Object.keys(briefDiff).length) attachments.briefDiff = briefDiff;
     if (jobRefs.length) attachments.jobRefs = jobRefs;
     if (!text.trim() && Object.keys(attachments).length === 0) return null;
+    // Recorded only on a reply with text, so a failed turn doesn't count as having flagged the gap.
+    if (state.gapsRaised && text.trim()) attachments.gapsRaised = state.gapsRaised;
     return appendMessage(conversationId, { role: "assistant", content: text.trim(), attachments });
   }
 }

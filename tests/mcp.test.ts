@@ -94,7 +94,7 @@ describe("MCP lane tools", () => {
 
   it("lists the ordered lanes and checklists only for an accessible brand", async () => {
     const { brandId, lanes } = await teamBrand();
-    const listed = await success<(Lane & { tasks: LaneTask[] })[]>(teammate, "list_lanes", { brandId }, "4 lanes, 0 claimed.");
+    const listed = await success<(Lane & { tasks: LaneTask[] })[]>(teammate, "list_lanes", { brandId }, "4 lanes, 0 claimed. Needs an owner: Positioning, Product.");
     expect(listed.map((lane) => lane.title)).toEqual(["Positioning", "Research", "Product", "Sourcing"]);
     expect(listed.map((lane) => lane.id)).toEqual(lanes.map((lane) => lane.id));
     expect(listed.every((lane) => lane.ownerId === null && lane.tasks.length === 0)).toBe(true);
@@ -116,7 +116,7 @@ describe("MCP lane tools", () => {
     const { brandId, lanes } = await teamBrand();
     const upperBrandId = brandId.toUpperCase();
     const args = { brandId: upperBrandId, laneId: lanes[1].id };
-    await success(teammate, "list_lanes", { brandId }, "4 lanes, 0 claimed.");
+    await success(teammate, "list_lanes", { brandId }, "4 lanes, 0 claimed. Needs an owner: Positioning, Product.");
     expect(await activity(brandId)).toHaveLength(0);
 
     await success(teammate, "claim_lane", args, "You own the Research lane.");
@@ -183,7 +183,7 @@ describe("MCP lane tools", () => {
     await failure(teammate, "update_task", { ...update, done: "true" }, "done");
     expect(await success<LaneTask>(teammate, "update_task", update, "Marked “Interview buyers” complete."))
       .toMatchObject({ id: task.id, done: true, doneBy: member.userId });
-    const listed = await success<(Lane & { tasks: LaneTask[] })[]>(founder, "list_lanes", { brandId }, "4 lanes, 1 claimed.");
+    const listed = await success<(Lane & { tasks: LaneTask[] })[]>(founder, "list_lanes", { brandId }, "4 lanes, 1 claimed. Needs an owner: Positioning, Product.");
     expect(listed[1].tasks).toMatchObject([{ id: task.id, done: true, doneBy: member.userId }]);
     expect(await success<LaneTask>(teammate, "update_task", { ...update, done: false }, "Marked “Interview buyers” incomplete."))
       .toMatchObject({ id: task.id, done: false, doneBy: null });
