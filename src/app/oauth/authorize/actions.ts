@@ -3,6 +3,7 @@
 import { redirect } from "next/navigation";
 import { auth } from "@/auth";
 import { createAuthCode, getClient, redirectUriAllowed } from "@/lib/oauth";
+import { formatScopes, parseScopes } from "@/lib/scopes";
 
 /** Re-validates the request from the form (never trust what the page rendered) and returns to the client. */
 async function parse(formData: FormData) {
@@ -31,7 +32,8 @@ export async function allowAction(formData: FormData) {
     userId: session.user.id,
     redirectUri,
     codeChallenge: challenge,
-    scope: p.get("scope") || "vybd",
+    // Grant exactly what the consent screen showed: the same parse of the same request.
+    scope: formatScopes(parseScopes(p.get("scope"))),
     resource: p.get("resource"),
   });
   redirect(back({ code }));

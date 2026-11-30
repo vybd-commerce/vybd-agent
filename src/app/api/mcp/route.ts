@@ -34,7 +34,7 @@ async function handle(req: Request) {
   if (!limit.ok) return tooManyRequests(limit.retryAfter, cors);
 
   const client = await getClient(token.clientId);
-  const server = createMcpServer(ctx, { clientName: client?.name });
+  const server = createMcpServer(ctx, { clientName: client?.name, scopes: token.scopes });
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   await server.connect(transport);
   const res = await transport.handleRequest(req);

@@ -1,6 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { redirectUriAllowed, validRedirectUri, verifyPkce } from "@/lib/oauth";
+import { ALL_SCOPES, BRAND_SCOPES, parseScopes } from "@/lib/scopes";
+import { findTool, toolAllowed, TOOLS, toolsFor } from "@/lib/tools";
 
 describe("PKCE", () => {
   const verifier = randomBytes(40).toString("base64url");
@@ -41,5 +43,29 @@ describe("loopback redirect ports", () => {
     expect(redirectUriAllowed(registered, "https://localhost:5555/callback")).toBe(false);
     expect(redirectUriAllowed(registered, "https://claude.ai:8443/api/mcp/auth_callback")).toBe(false);
     expect(redirectUriAllowed(registered, "not a url")).toBe(false);
+  });
+});
+
+describe("scopes", () => {
+  it("keeps known scopes in a stable order and drops unknown ones", () => {
+    expect(parseScopes("jobs:approve brand:read openid")).toEqual(["brand:read", "jobs:approve"]);
+    expect(parseScopes("work")).toEqual(["work"]);
+  });
+
+  it("treats legacy, empty and unrecognised requests as all brand scopes", () => {
+    for (const raw of [null, undefined, "", "vybd", "offline_access"]) expect(parseScopes(raw)).toEqual(BRAND_SCOPES);
+    expect(parseScopes("vybd work")).toEqual([...BRAND_SCOPES, "work"]);
+  });
+
+  it("declares a known scope on every tool", () => {
+    for (const t of TOOLS) expect(ALL_SCOPES).toContain(t.scope);
+  });
+
+  it("gates tools by scope; web callers without scopes may call anything", () => {
+    const update = findTool("update_brand_brief")!;
+    expect(toolAllowed(update, ["brand:read"])).toBe(false);
+    expect(toolAllowed(update, ["brand:write"])).toBe(true);
+    expect(toolAllowed(update, undefined)).toBe(true);
+    expect(toolsFor("mcp", ["brand:read"]).every((t) => t.scope === "brand:read")).toBe(true);
   });
 });

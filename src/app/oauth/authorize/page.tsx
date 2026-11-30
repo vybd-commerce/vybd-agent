@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { auth } from "@/auth";
 import { Wordmark } from "@/components/wordmark";
 import { getClient, redirectUriAllowed } from "@/lib/oauth";
+import { parseScopes, SCOPES } from "@/lib/scopes";
 import { allowAction, denyAction } from "./actions";
 
 type Params = Record<string, string | string[] | undefined>;
@@ -38,14 +39,21 @@ export default async function AuthorizePage({ searchParams }: PageProps<"/oauth/
   if (!session?.user?.id) redirect(`/login?next=${encodeURIComponent(`/oauth/authorize?${query}`)}`);
 
   const name = client.name || "This app";
+  const scopes = parseScopes(str(p.scope));
   return (
     <main className="flex min-h-full items-center justify-center px-4 py-16">
       <div className="w-full max-w-[380px]">
         <Wordmark />
         <h1 className="mt-8 text-[24px] font-display font-normal tracking-[-0.015em]">Connect {name} to Vybd</h1>
-        <p className="mt-2 text-ink-2">
-          {name} will be able to read and update your brands and briefs, quote jobs, and send you checkout links for paid work. It can’t pay for anything.
-        </p>
+        <p className="mt-2 text-ink-2">{name} is asking to:</p>
+        <ul className="mt-3 space-y-2">
+          {scopes.map((s) => (
+            <li key={s} className="flex gap-2 text-[14px]">
+              <span aria-hidden className="text-accent">✓</span>
+              <span>{SCOPES[s]}</span>
+            </li>
+          ))}
+        </ul>
         <p className="mt-4 text-[13px] text-ink-3">Signed in as {session.user.email}</p>
         <div className="mt-6 flex gap-2">
           <form action={allowAction} className="flex-1">

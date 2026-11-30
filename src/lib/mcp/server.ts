@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { INTERVIEW_SCRIPT, JOBS_GUIDE } from "@/lib/agent/prompts";
 import { BRIEF_LABELS, type BriefFieldKey } from "@/lib/brief";
+import type { Scope } from "@/lib/scopes";
 import type { Ctx } from "@/lib/services/context";
 import { logAgentActivity } from "@/lib/services/conversations";
 import { appUrl } from "@/lib/stripe";
@@ -109,20 +110,24 @@ export function activityLine(tool: string, args: unknown, result: unknown): { br
   }
 }
 
-/** Build an MCP server bound to one signed-in user. Tools are the same table the web agent uses. */
-export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null } = {}) {
+/**
+ * Build an MCP server bound to one signed-in user. Tools are the same table the web agent uses,
+ * narrowed to the token's scopes: tools it can't call aren't listed, and runTool refuses them anyway.
+ */
+export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null; scopes: readonly Scope[] }) {
   const client = opts.clientName?.trim() || "an AI agent";
   const server = new McpServer(
     { name: "vybd", version: "1.0.0" },
     { instructions: MCP_PREAMBLE },
   );
 
-  for (const tool of toolsFor("mcp")) {
+  const { scopes } = opts;
+  for (const tool of toolsFor("mcp", scopes)) {
     server.registerTool(
       tool.name,
       { description: tool.description, inputSchema: tool.input },
       async (args: unknown) => {
-        const res = await runTool(tool.name, args, { ctx, surface: "mcp" });
+        const res = await runTool(tool.name, args, { ctx, surface: "mcp", scopes });
         if (!res.ok) return { content: [{ type: "text" as const, text: res.error }], isError: true };
         const activity = "writes" in tool && tool.writes ? activityLine(tool.name, args, res.result) : null;
         if (activity) {
