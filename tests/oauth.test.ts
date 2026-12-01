@@ -43,3 +43,16 @@ describe("loopback redirect ports", () => {
     expect(redirectUriAllowed(registered, "not a url")).toBe(false);
   });
 });
+
+describe("agentForClientName", () => {
+  it("maps registered client names to agents", async () => {
+    const { agentForClientName } = await import("@/lib/oauth");
+    expect(agentForClientName("Claude")).toBe("claude");
+    expect(agentForClientName("claude-code (vybd)")).toBe("claude-code");
+    expect(agentForClientName("Codex")).toBe("codex");
+    expect(agentForClientName("ChatGPT")).toBe("chatgpt");
+    expect(agentForClientName("Cursor")).toBe("cursor");
+    expect(agentForClientName("MCP Inspector")).toBe("other");
+    expect(agentForClientName(null)).toBe("other");
+  });
+});
