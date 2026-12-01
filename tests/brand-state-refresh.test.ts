@@ -46,25 +46,57 @@ describe("brand state refresh", () => {
     expect(onState).toHaveBeenCalledExactlyOnceWith(snapshot);
   });
 
-  it("serializes reads and discards a delayed snapshot if another change has arrived", async () => {
-    const older = deferredResponse();
+  it("applies a delayed snapshot before reading a queued change", async () => {
+    const response = deferredResponse();
+    const older = { lanes: [{ ownerId: null }] };
     const newer = { lanes: [{ ownerId: "current-owner" }] };
-    fetchState.mockReturnValueOnce(older.promise).mockResolvedValueOnce(Response.json(newer));
+    fetchState.mockReturnValueOnce(response.promise).mockResolvedValueOnce(Response.json(newer));
 
     const first = refresher.refresh();
     await vi.runAllTimersAsync();
     expect(fetchState).toHaveBeenCalledTimes(1);
-    const next = refresher.refresh();
+    expect(refresher.refresh()).toBe(first);
     refresher.refresh();
     await vi.runAllTimersAsync();
     expect(fetchState).toHaveBeenCalledTimes(1);
 
-    older.resolve(Response.json({ lanes: [{ ownerId: null }] }));
+    response.resolve(Response.json(older));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onState).toHaveBeenCalledExactlyOnceWith(older);
+    expect(fetchState).toHaveBeenCalledTimes(1);
+
     await vi.runAllTimersAsync();
-    await Promise.all([first, next]);
+    await first;
 
     expect(fetchState).toHaveBeenCalledTimes(2);
-    expect(onState).toHaveBeenCalledExactlyOnceWith(newer);
+    expect(onState).toHaveBeenCalledTimes(2);
+    expect(onState).toHaveBeenLastCalledWith(newer);
+  });
+
+  it("applies snapshots and settles refreshes while SSE events keep queuing reads", async () => {
+    const snapshots = ["first-owner", "second-owner", "third-owner"].map((ownerId) => ({ lanes: [{ ownerId }] }));
+    const responses = snapshots.map(() => deferredResponse());
+    for (const response of responses) fetchState.mockReturnValueOnce(response.promise);
+
+    void refresher.refresh();
+    for (const [index, response] of responses.entries()) {
+      await vi.advanceTimersByTimeAsync(120);
+      expect(fetchState).toHaveBeenCalledTimes(index + 1);
+
+      const settled = vi.fn();
+      const refresh = refresher.refresh();
+      void refresh.then(settled);
+      expect(refresher.refresh()).toBe(refresh);
+      expect(settled).not.toHaveBeenCalled();
+
+      response.resolve(Response.json(snapshots[index]));
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(onState).toHaveBeenCalledTimes(index + 1);
+      expect(onState).toHaveBeenLastCalledWith(snapshots[index]);
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(fetchState).toHaveBeenCalledTimes(index + 1);
+    }
   });
 
   it("recovers from HTTP and network failures without a new refresh signal", async () => {

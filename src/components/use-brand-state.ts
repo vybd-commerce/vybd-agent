@@ -39,19 +39,16 @@ export function createBrandStateRefresher(
     reading = false;
 
     if (controller.signal.aborted) return;
-    // A change during the read may only be visible in the next snapshot.
-    if (invalidated) {
-      schedule(REFRESH_DELAY);
-      return;
-    }
-
     if (nextState) onState(nextState);
     onFailure(!nextState);
     settle?.();
     settle = undefined;
     pending = undefined;
 
-    if (!nextState && retryable && retries < RETRY_DELAYS.length) {
+    // A change during the read may only be visible in the next snapshot.
+    if (invalidated) {
+      schedule(REFRESH_DELAY);
+    } else if (!nextState && retryable && retries < RETRY_DELAYS.length) {
       schedule(RETRY_DELAYS[retries++]);
     }
   }
