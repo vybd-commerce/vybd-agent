@@ -2,7 +2,7 @@ import { listen } from "@/db";
 import { OPS_CHANNEL } from "@/lib/services/events";
 import { getCtx } from "@/lib/session";
 
-export const maxDuration = 300; // Vercel Hobby cap; clients reconnect and catch up on "ready".
+export const maxDuration = 300; // Capped at 300s for Vercel preview deploys; clients reconnect and catch up on "ready".
 
 /** Live job changes for the ops console. */
 export async function GET(req: Request) {

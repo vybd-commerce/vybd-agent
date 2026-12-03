@@ -20,6 +20,14 @@ describe("sanitizeNext redirect validation", () => {
     expect(sanitizeNext("\\evil.com")).toBe("/");
   });
 
+  it("rejects URLs containing ASCII control characters", () => {
+    expect(sanitizeNext("/\t/evil.com")).toBe("/");
+    expect(sanitizeNext("/\r/evil.com")).toBe("/");
+    expect(sanitizeNext("/\n/evil.com")).toBe("/");
+    expect(sanitizeNext("/dashboard\x00")).toBe("/");
+    expect(sanitizeNext("/dashboard\x7f")).toBe("/");
+  });
+
   it("rejects absolute URLs with protocol or domain", () => {
     expect(sanitizeNext("https://evil.com")).toBe("/");
     expect(sanitizeNext("http://evil.com/login")).toBe("/");

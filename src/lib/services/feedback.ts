@@ -6,7 +6,7 @@ import { BRIEF_FIELDS, type BriefFieldKey, type BriefFields } from "@/lib/brief"
 import { rateLimit } from "@/lib/rate-limit";
 import { appUrl } from "@/lib/stripe";
 import type { Ctx } from "./context";
-import { NotFoundError } from "./context";
+import { NotFoundError, RateLimitError } from "./context";
 import { advanceStage, getBrand, getBrandBySlug, getMemberBrand, isMember } from "./brands";
 import { latestBrief } from "./brief";
 import { emitBrandEvent } from "./events";
@@ -68,14 +68,25 @@ export async function submitFeedback(
   const brand = await getBrandBySlug(slug);
   if (!brand || !brand.sharePublished) throw new NotFoundError("Page not found");
 
-  const ipHash = who.ip ? hashIp(who.ip, brand.id) : null;
-  const limit = await rateLimit(`feedback:${brand.id}:${ipHash ?? "anon"}`, FEEDBACK_RATE_LIMIT, FEEDBACK_WINDOW_SEC);
-  if (!limit.ok) {
-    throw new Error("Too many submissions. Try again later.");
-  }
-
   const data = feedbackInputSchema.parse(input);
   const fromTeam = Boolean(who.userId && (brand.ownerId === who.userId || (await isMember(brand.id, who.userId))));
+  const ip = who.ip?.trim() || null;
+  const ipHash = ip ? hashIp(ip, brand.id) : null;
+
+  if (!fromTeam) {
+    const rateKey = ipHash
+      ? `feedback:${brand.id}:${ipHash}`
+      : who.userId
+        ? `feedback:${brand.id}:user:${who.userId}`
+        : null;
+    if (rateKey) {
+      const limit = await rateLimit(rateKey, FEEDBACK_RATE_LIMIT, FEEDBACK_WINDOW_SEC);
+      if (!limit.ok) {
+        throw new RateLimitError(limit.retryAfter);
+      }
+    }
+  }
+
   await db.insert(schema.feedback).values({
     brandId: brand.id,
     wouldBuy: data.wouldBuy,

@@ -11,6 +11,7 @@ import { createBrand, renameBrand, setShareSettings } from "@/lib/services/brand
 import { updateBrandBrief } from "@/lib/services/brief";
 import { createSharePage, feedbackInputSchema, submitFeedback } from "@/lib/services/feedback";
 import { acceptInvite, getOrCreateInvite, resetInvite } from "@/lib/services/invites";
+import { trustedClientIp } from "@/lib/rate-limit";
 import { sanitizeNext } from "@/app/login/safe-next";
 import {
   acceptJob,
@@ -186,7 +187,7 @@ export async function failJobAction(jobId: string, reason: string) {
 export async function submitFeedbackAction(slug: string, input: z.infer<typeof feedbackInputSchema>) {
   return wrap(async () => {
     const h = await headers();
-    const ip = h.get("x-forwarded-for")?.split(",")[0]?.trim() || h.get("x-real-ip");
+    const ip = trustedClientIp(h);
     const ctx = await getCtx();
     return submitFeedback(slug, input, { ip, userId: ctx?.userId });
   });
