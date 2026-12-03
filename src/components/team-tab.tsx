@@ -38,14 +38,16 @@ function LaneCard({ lane, owner, viewer, brandId, onRefresh, refreshFailed }: {
   function mutate(action: () => Promise<ActionResult>, onSuccess?: () => void) {
     setError(null);
     start(async () => {
+      let succeeded = false;
       try {
         const result = await action();
-        if (result.ok) onSuccess?.();
-        else setError(result.error);
+        succeeded = result.ok;
+        if (!result.ok) setError(result.error);
       } catch {
         setError("Couldn’t confirm that change. Check the lane before trying again.");
       }
       await onRefresh();
+      if (succeeded) onSuccess?.();
     });
   }
 

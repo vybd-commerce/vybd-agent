@@ -3,7 +3,7 @@ import { z } from "zod";
 import { anthropic, describeAnthropicError, FALLBACK_PARAMS, MODEL } from "@/lib/anthropic";
 import { type BriefDiff, formatValue, BRIEF_FIELDS } from "@/lib/brief";
 import { chatProvider, describeOpenRouterError, type ORMessage, type ORTool, streamCompletion } from "@/lib/openrouter";
-import { listMembers, type Member } from "@/lib/services/brands";
+import { listMembers, memberName, type Member } from "@/lib/services/brands";
 import { getBrandBrief } from "@/lib/services/brief";
 import type { Ctx } from "@/lib/services/context";
 import { appendMessage, listMessages, type Message } from "@/lib/services/conversations";
@@ -69,10 +69,6 @@ const OR_TOOLS: ORTool[] = TOOL_DEFS.map((t) => ({
   type: "function",
   function: { name: t.name, description: t.description ?? "", parameters: t.input_schema },
 }));
-
-export function memberName(m: Pick<Member, "name" | "email">) {
-  return m.name ?? m.email?.split("@")[0] ?? "Member";
-}
 
 async function brandState(ctx: Ctx, brandId: string, members: Member[]) {
   const [brief, jobs, feedback] = await Promise.all([

@@ -57,6 +57,28 @@ it("serves the ordered team and checklist state on initial load and after a team
 
   vi.mocked(getCtx).mockResolvedValue(outsider);
   expect((await getBrandStateResponse(request, route)).status).toBe(403);
+  const operator = { ...outsider, role: "operator" } as const;
+  expect(await listLanes(operator, brand.id)).toMatchObject([{ id: lanes[0].id }, { id: research.id }, { id: lanes[2].id }, { id: lanes[3].id }]);
+  await expect(listLanes(outsider, brand.id)).rejects.toMatchObject({ status: 403 });
+  vi.mocked(getCtx).mockResolvedValue(operator);
+  expect((await getBrandStateResponse(request, route)).status).toBe(200);
   vi.mocked(getCtx).mockResolvedValue(null);
   expect((await getBrandStateResponse(request, route)).status).toBe(401);
+});
+
+it("uses a member's email local part for blank profile names", async () => {
+  const suffix = randomUUID();
+  const [owner, blank, whitespace] = await db.insert(schema.users).values([
+    { name: " Founder ", email: `founder-${suffix}@test.dev` },
+    { name: "", email: `blank-${suffix}@test.dev` },
+    { name: " \t ", email: `whitespace-${suffix}@test.dev` },
+  ]).returning();
+  const ctx: Ctx = { userId: owner.id, role: "user" };
+  const brand = await createBrand(ctx, { name: "Team names" });
+  const { token } = await getOrCreateInvite(ctx, brand.id);
+  await acceptInvite({ userId: blank.id, role: "user" }, token);
+  await acceptInvite({ userId: whitespace.id, role: "user" }, token);
+
+  const { members } = await getBrandState(ctx, brand.id);
+  expect(members.map(({ name }) => name)).toEqual(["Founder", `blank-${suffix}`, `whitespace-${suffix}`]);
 });

@@ -2,9 +2,16 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { BrandState } from "@/lib/services/brand-state";
+import type { Message } from "@/lib/services/conversations";
 
 const REFRESH_DELAY = 120;
 const RETRY_DELAYS = [500, 1500];
+
+function createRefreshBatch() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 export function createBrandStateRefresher(
   brandId: string,
@@ -13,20 +20,19 @@ export function createBrandStateRefresher(
 ) {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout>;
-  let reading = false;
-  let invalidated = false;
   let retries = 0;
-  let pending: Promise<void> | undefined;
-  let settle: (() => void) | undefined;
+  let active: ReturnType<typeof createRefreshBatch> | undefined;
+  let queued: ReturnType<typeof createRefreshBatch> | undefined;
 
   function schedule(delay: number) {
-    clearTimeout(timer);
     timer = setTimeout(() => void read(), delay);
   }
 
   async function read() {
-    reading = true;
-    invalidated = false;
+    // A retry starts a fresh read, so it also covers calls queued before it starts.
+    if (active && queued) void active.promise.then(queued.resolve);
+    active ??= queued;
+    queued = undefined;
     let nextState: BrandState | undefined;
     let retryable = false;
     try {
@@ -36,41 +42,52 @@ export function createBrandStateRefresher(
     } catch {
       retryable = true;
     }
-    reading = false;
-
     if (controller.signal.aborted) return;
+
+    if (!nextState && retryable && retries < RETRY_DELAYS.length) {
+      schedule(RETRY_DELAYS[retries++]);
+      return;
+    }
+
     if (nextState) onState(nextState);
     onFailure(!nextState);
-    settle?.();
-    settle = undefined;
-    pending = undefined;
+    active?.resolve();
+    active = undefined;
+    retries = 0;
 
-    // A change during the read may only be visible in the next snapshot.
-    if (invalidated) {
-      schedule(REFRESH_DELAY);
-    } else if (!nextState && retryable && retries < RETRY_DELAYS.length) {
-      schedule(RETRY_DELAYS[retries++]);
-    }
+    // Settle the callers this read covered even if more events arrived during it.
+    if (queued) schedule(REFRESH_DELAY);
   }
 
   function refresh() {
     if (controller.signal.aborted) return Promise.resolve();
-    if (reading) invalidated = true;
-    if (pending) return pending;
-
-    pending = new Promise<void>((resolve) => { settle = resolve; });
-    retries = 0;
-    if (!reading) schedule(REFRESH_DELAY);
-    return pending;
+    if (queued) return queued.promise;
+    queued = createRefreshBatch();
+    if (!active) schedule(REFRESH_DELAY);
+    return queued.promise;
   }
 
   function dispose() {
     clearTimeout(timer);
     controller.abort();
-    settle?.();
+    active?.resolve();
+    queued?.resolve();
+    active = undefined;
+    queued = undefined;
   }
 
   return { refresh, dispose };
+}
+
+export function reconcileChatMessages(snapshot: BrandState, acknowledged: Message[]) {
+  const ids = new Set(snapshot.messages.map((message) => message.id));
+  const pendingChatMessages = acknowledged.filter((message) => !ids.has(message.id));
+  if (!pendingChatMessages.length) return { state: snapshot, pendingChatMessages };
+
+  const messages = [...snapshot.messages, ...pendingChatMessages].sort(
+    (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
+  );
+  return { state: { ...snapshot, messages }, pendingChatMessages };
 }
 
 /**
@@ -78,11 +95,19 @@ export function createBrandStateRefresher(
  * (from this tab, another tab, MCP, the worker or an operator) and we refetch.
  */
 export function useBrandState(initial: BrandState) {
-  const [state, setState] = useState(initial);
+  const [{ state, pendingChatMessages }, setView] = useState(() => reconcileChatMessages(initial, []));
   const [flash, setFlash] = useState<{ keys: string[]; at: number }>({ keys: [], at: 0 });
   const [refreshFailed, setRefreshFailed] = useState(false);
   const brandId = initial.brand.id;
   const refresher = useRef<{ brandId: string; refresh: () => Promise<void> } | null>(null);
+
+  const rememberChatMessage = useCallback((message: Message) => {
+    setView((current) => {
+      const next = reconcileChatMessages(current.state, [message]);
+      if (!next.pendingChatMessages.length) return current;
+      return { state: next.state, pendingChatMessages: [...current.pendingChatMessages, message] };
+    });
+  }, []);
 
   const refresh = useCallback(() => {
     const current = refresher.current;
@@ -90,7 +115,9 @@ export function useBrandState(initial: BrandState) {
   }, [brandId]);
 
   useEffect(() => {
-    const { refresh, dispose } = createBrandStateRefresher(brandId, setState, setRefreshFailed);
+    const { refresh, dispose } = createBrandStateRefresher(brandId, (snapshot) => {
+      setView((current) => reconcileChatMessages(snapshot, current.pendingChatMessages));
+    }, setRefreshFailed);
     refresher.current = { brandId, refresh };
     let es: EventSource | null = null;
     let retry: ReturnType<typeof setTimeout>;
@@ -121,5 +148,6 @@ export function useBrandState(initial: BrandState) {
     };
   }, [brandId]);
 
-  return { state, refresh, refreshFailed, flash };
+  const hasPendingChatReply = pendingChatMessages.some((message) => message.role === "assistant");
+  return { state, refresh, refreshFailed, flash, rememberChatMessage, hasPendingChatReply };
 }

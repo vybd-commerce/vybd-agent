@@ -1,7 +1,7 @@
 import { and, asc, eq, exists, inArray, isNull, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { type Ctx, ForbiddenError, InvalidStateError, NotFoundError } from "./context";
-import { getBrand, getMemberBrand } from "./brands";
+import { getBrand, getMemberBrand, type Brand } from "./brands";
 import { emitBrandEvent } from "./events";
 
 // Keep in sync with the backfill in drizzle/0009_lanes.sql.
@@ -25,9 +25,13 @@ export async function createDefaultLanes(brandId: string) {
 
 /** Lanes with their tasks, in display order. Operators can read too. */
 export async function listLanes(ctx: Ctx, brandId: string) {
-  await getBrand(ctx, brandId);
+  return listLanesForBrand(await getBrand(ctx, brandId));
+}
+
+/** Use only with a brand already authorized for the current caller. */
+export async function listLanesForBrand(brand: Brand) {
   const lanes = await db.query.lanes.findMany({
-    where: eq(schema.lanes.brandId, brandId),
+    where: eq(schema.lanes.brandId, brand.id),
     orderBy: asc(schema.lanes.position),
   });
   const tasks = lanes.length

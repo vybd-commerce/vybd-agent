@@ -1,11 +1,11 @@
 import type { AutopilotView } from "@/lib/autopilot";
 import type { Ctx } from "./context";
-import { getBrand, listMembers } from "./brands";
+import { getBrand, listMembers, memberName } from "./brands";
 import { getBrandBrief } from "./brief";
 import { latestConversation, listMessages } from "./conversations";
 import { getFeedback } from "./feedback";
 import { listJobs } from "./jobs";
-import { listLanes } from "./lanes";
+import { listLanesForBrand } from "./lanes";
 import { recordUnlock, scoreFrom } from "./score";
 
 /** Everything the three-column brand screen needs, in one read. */
@@ -18,7 +18,7 @@ export async function getBrandState(ctx: Ctx, brandId: string) {
     getFeedback(ctx, brandId),
     conversation ? listMessages(ctx, conversation.id) : Promise.resolve([]),
     listMembers(brandId),
-    listLanes(ctx, brandId),
+    listLanesForBrand(brand),
   ]);
   const score = scoreFrom({
     fields: brief.fields,
@@ -42,7 +42,7 @@ export async function getBrandState(ctx: Ctx, brandId: string) {
     // The viewer's own role decides which controls show (approve, share settings, reset invite).
     viewerId: ctx.userId,
     viewerRole: brand.ownerId === ctx.userId ? ("owner" as const) : ("member" as const),
-    members: members.map((m) => ({ userId: m.userId, name: m.name ?? m.email?.split("@")[0] ?? "Member", image: m.image, role: m.role })),
+    members: members.map((m) => ({ userId: m.userId, name: memberName(m), image: m.image, role: m.role })),
     lanes: lanes.map(({ id, title, ownerId, tasks }) => ({
       id,
       title,

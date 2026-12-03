@@ -5,6 +5,7 @@ import { runChatTurn, type ChatEvent } from "@/lib/agent/orchestrator";
 import { streamCompletion } from "@/lib/openrouter";
 import { createBrand } from "@/lib/services/brands";
 import { ensureConversation } from "@/lib/services/conversations";
+import { acceptInvite, getOrCreateInvite } from "@/lib/services/invites";
 import { listLanes } from "@/lib/services/lanes";
 
 vi.mock(import("@/lib/openrouter"), async (importOriginal) => ({
@@ -18,10 +19,17 @@ afterAll(async () => {
 });
 
 it("exposes lane tools in web chat and uses the active brand for tool calls", async () => {
-  const [user] = await db.insert(schema.users).values({ email: `web-lanes-${randomUUID()}@test.dev` }).returning();
+  const ownerEmailName = `web-lanes-${randomUUID()}`;
+  const teammateEmailName = `teammate-${randomUUID()}`;
+  const [user, teammate] = await db.insert(schema.users).values([
+    { name: " ", email: `${ownerEmailName}@test.dev` },
+    { name: "", email: `${teammateEmailName}@test.dev` },
+  ]).returning();
   const ctx = { userId: user.id, role: "user" as const };
   const active = await createBrand(ctx, { name: "Active brand" });
   const other = await createBrand(ctx, { name: "Other brand" });
+  const { token } = await getOrCreateInvite(ctx, active.id);
+  await acceptInvite({ userId: teammate.id, role: "user" }, token);
   const conversation = await ensureConversation(ctx, active.id, "web");
   if (!conversation) throw new Error("Could not create the test conversation");
   const [activeLane] = await listLanes(ctx, active.id);
@@ -56,7 +64,10 @@ it("exposes lane tools in web chat and uses the active brand for tool calls", as
   });
 
   expect(complete).toHaveBeenCalledTimes(2);
-  const [{ tools }] = complete.mock.calls[0];
+  const [{ tools, messages: initialMessages }] = complete.mock.calls[0];
+  expect(initialMessages.find(({ role, content }) => role === "user" && content.includes("<brand_state>"))?.content).toContain(
+    `Team: ${ownerEmailName} (owner), ${teammateEmailName}. This turn is from ${ownerEmailName}.`,
+  );
   const schemas = {
     list_lanes: [],
     claim_lane: ["laneId"],

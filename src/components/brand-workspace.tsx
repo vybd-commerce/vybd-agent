@@ -1,10 +1,11 @@
 "use client";
 
 import { useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useRef, useState, useTransition } from "react";
+import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 import { renameBrandAction } from "@/app/actions";
 import type { ChatEvent } from "@/lib/agent/orchestrator";
 import type { BrandState } from "@/lib/services/brand-state";
+import type { Message } from "@/lib/services/conversations";
 import { AUTOPILOT_HOURS, type AutopilotView } from "@/lib/autopilot";
 import type { NextStep } from "@/lib/types";
 import { BriefTab } from "./brief-tab";
@@ -104,7 +105,11 @@ function BrandName({ id, name }: { id: string; name: string }) {
 }
 
 export function BrandWorkspace({ initial }: { initial: BrandState }) {
-  const { state, refresh, refreshFailed, flash } = useBrandState(initial);
+  return <BrandWorkspaceView key={initial.brand.id} initial={initial} />;
+}
+
+function BrandWorkspaceView({ initial }: { initial: BrandState }) {
+  const { state, refresh, refreshFailed, flash, rememberChatMessage, hasPendingChatReply } = useBrandState(initial);
   const searchParams = useSearchParams();
   // Returning from checkout (?job=…) opens that job.
   const [tab, setTab] = useState<Tab>(() => (searchParams.get("job") ? "jobs" : "brief"));
@@ -119,9 +124,11 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
   const [editingSpec, setEditingSpec] = useState(false);
   const [pendingUser, setPendingUser] = useState<string | null>(null);
   const [streaming, setStreaming] = useState<StreamingReply | null>(null);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ text: string; retry: string } | null>(null);
+  const [retryingRefresh, startRefresh] = useTransition();
   const abort = useRef<AbortController | null>(null);
-  const busy = Boolean(streaming || pendingUser);
+  useEffect(() => () => abort.current?.abort(), []);
   const brandId = state.brand.id;
 
   const viewJob = useCallback((id: string) => {
@@ -140,7 +147,8 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
 
   const send = useCallback(
     async (text: string) => {
-      if (busy) return;
+      if (abort.current) return;
+      setBusy(true);
       setError(null);
       setPendingUser(text);
       setMobilePanel(false);
@@ -149,6 +157,7 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
       const reply: StreamingReply = { text: "", chips: [], nextSteps: [], jobRefs: [], activity: null };
       setStreaming({ ...reply });
       let failed: string | null = null;
+      let savedReply: Message | undefined;
 
       try {
         const res = await fetch("/api/chat", {
@@ -174,6 +183,7 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
               const e = JSON.parse(part.slice(6)) as ChatEvent;
               switch (e.type) {
                 case "user_message":
+                  rememberChatMessage(e.message);
                   setPendingUser(null);
                   break;
                 case "text":
@@ -194,7 +204,11 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
                 case "next_steps":
                   reply.nextSteps = e.steps;
                   break;
+                case "done":
+                  savedReply = e.message;
+                  break;
                 case "error":
+                  savedReply = e.message;
                   failed = e.error;
                   break;
               }
@@ -205,13 +219,18 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
       } catch {
         if (!controller.signal.aborted) failed = "Connection lost.";
       }
+      if (savedReply) {
+        rememberChatMessage(savedReply);
+        setStreaming(null);
+      }
       await refresh();
       setPendingUser(null);
       setStreaming(null);
+      setBusy(false);
       abort.current = null;
       if (failed && !controller.signal.aborted) setError({ text: failed, retry: text });
     },
-    [brandId, busy, refresh],
+    [brandId, refresh, rememberChatMessage],
   );
 
   const onNextStep = useCallback((s: NextStep) => (s.kind === "invite" ? setShare("invite") : send(NEXT_STEP_PROMPTS[s.kind])), [send]);
@@ -305,6 +324,14 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
             </div>
           </div>
           <div className="mx-auto w-full max-w-[640px] px-4 pb-6 md:px-6">
+            {refreshFailed && hasPendingChatReply && (
+              <div className="mb-2 flex flex-wrap items-center gap-x-2 text-[13px]">
+                <p role="status" className="text-ink-2">Couldn’t refresh the conversation.</p>
+                <button type="button" disabled={retryingRefresh} onClick={() => startRefresh(refresh)} className="min-h-10 font-medium underline underline-offset-2 disabled:opacity-50">
+                  {retryingRefresh ? "Refreshing…" : "Retry refresh"}
+                </button>
+              </div>
+            )}
             <Composer onSend={send} busy={busy} onStop={() => abort.current?.abort()} autoFocus={empty} />
           </div>
         </section>
@@ -331,10 +358,16 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
                   tabIndex={tab === t.key ? 0 : -1}
                   onClick={() => setTab(t.key)}
                   onKeyDown={(event) => {
-                    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                    let nextIndex: number;
+                    switch (event.key) {
+                      case "Home": nextIndex = 0; break;
+                      case "End": nextIndex = tabs.length - 1; break;
+                      case "ArrowLeft": nextIndex = (index - 1 + tabs.length) % tabs.length; break;
+                      case "ArrowRight": nextIndex = (index + 1) % tabs.length; break;
+                      default: return;
+                    }
                     event.preventDefault();
-                    const offset = event.key === "ArrowRight" ? 1 : -1;
-                    const next = tabs[(index + offset + tabs.length) % tabs.length];
+                    const next = tabs[nextIndex];
                     setTab(next.key);
                     event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`#brand-tab-${next.key}`)?.focus();
                   }}

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createBrandStateRefresher } from "@/components/use-brand-state";
+import { createBrandStateRefresher, reconcileChatMessages } from "@/components/use-brand-state";
+import type { BrandState } from "@/lib/services/brand-state";
+import type { Message } from "@/lib/services/conversations";
 
 function deferredResponse() {
   let resolve!: (response: Response) => void;
@@ -46,7 +48,7 @@ describe("brand state refresh", () => {
     expect(onState).toHaveBeenCalledExactlyOnceWith(snapshot);
   });
 
-  it("applies a delayed snapshot before reading a queued change", async () => {
+  it("keeps mutation and chat callers waiting for a read started after their change", async () => {
     const response = deferredResponse();
     const older = { lanes: [{ ownerId: null }] };
     const newer = { lanes: [{ ownerId: "current-owner" }] };
@@ -55,22 +57,32 @@ describe("brand state refresh", () => {
     const first = refresher.refresh();
     await vi.runAllTimersAsync();
     expect(fetchState).toHaveBeenCalledTimes(1);
-    expect(refresher.refresh()).toBe(first);
-    refresher.refresh();
+    const mutation = vi.fn();
+    mutation();
+    const afterMutation = refresher.refresh();
+    const afterChat = refresher.refresh();
+    const resumed = vi.fn();
+    void afterMutation.then(resumed);
+    expect(afterMutation).not.toBe(first);
+    expect(afterChat).toBe(afterMutation);
     await vi.runAllTimersAsync();
     expect(fetchState).toHaveBeenCalledTimes(1);
 
     response.resolve(Response.json(older));
     await vi.advanceTimersByTimeAsync(0);
+    await first;
     expect(onState).toHaveBeenCalledExactlyOnceWith(older);
     expect(fetchState).toHaveBeenCalledTimes(1);
+    expect(resumed).not.toHaveBeenCalled();
 
     await vi.runAllTimersAsync();
-    await first;
+    await afterMutation;
 
     expect(fetchState).toHaveBeenCalledTimes(2);
     expect(onState).toHaveBeenCalledTimes(2);
     expect(onState).toHaveBeenLastCalledWith(newer);
+    expect(resumed).toHaveBeenCalledTimes(1);
+    expect(mutation).toHaveBeenCalledTimes(1);
   });
 
   it("applies snapshots and settles refreshes while SSE events keep queuing reads", async () => {
@@ -78,7 +90,8 @@ describe("brand state refresh", () => {
     const responses = snapshots.map(() => deferredResponse());
     for (const response of responses) fetchState.mockReturnValueOnce(response.promise);
 
-    void refresher.refresh();
+    let covered = vi.fn();
+    void refresher.refresh().then(covered);
     for (const [index, response] of responses.entries()) {
       await vi.advanceTimersByTimeAsync(120);
       expect(fetchState).toHaveBeenCalledTimes(index + 1);
@@ -94,8 +107,10 @@ describe("brand state refresh", () => {
 
       expect(onState).toHaveBeenCalledTimes(index + 1);
       expect(onState).toHaveBeenLastCalledWith(snapshots[index]);
-      expect(settled).toHaveBeenCalledTimes(1);
+      expect(covered).toHaveBeenCalledTimes(1);
+      expect(settled).not.toHaveBeenCalled();
       expect(fetchState).toHaveBeenCalledTimes(index + 1);
+      covered = settled;
     }
   });
 
@@ -105,24 +120,43 @@ describe("brand state refresh", () => {
       .mockRejectedValueOnce(new TypeError("Failed to fetch"))
       .mockResolvedValueOnce(Response.json(snapshot));
 
-    const refresh = refresher.refresh();
+    const mutate = vi.fn().mockResolvedValue(undefined);
+    const finished = vi.fn();
+    const update = (async () => {
+      await mutate();
+      await refresher.refresh();
+      finished();
+    })();
     await vi.advanceTimersByTimeAsync(120);
-    await refresh;
-    expect(onFailure).toHaveBeenLastCalledWith(true);
+    expect(onFailure).not.toHaveBeenCalled();
     expect(onState).not.toHaveBeenCalled();
+    expect(finished).not.toHaveBeenCalled();
+    const duringBackoff = refresher.refresh();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(finished).not.toHaveBeenCalled();
 
     await vi.runAllTimersAsync();
+    await Promise.all([update, duringBackoff]);
     expect(fetchState).toHaveBeenCalledTimes(3);
     expect(onState).toHaveBeenCalledExactlyOnceWith(snapshot);
-    expect(onFailure).toHaveBeenLastCalledWith(false);
+    expect(onFailure).toHaveBeenCalledExactlyOnceWith(false);
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(finished).toHaveBeenCalledTimes(1);
   });
 
   it("bounds automatic retries and allows a manual refresh to recover afterward", async () => {
     fetchState.mockImplementation(async () => new Response(null, { status: 503 }));
-    void refresher.refresh();
+    const settled = vi.fn();
+    void refresher.refresh().then(settled);
+    await vi.advanceTimersByTimeAsync(620);
+    expect(fetchState).toHaveBeenCalledTimes(2);
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(settled).not.toHaveBeenCalled();
     await vi.runAllTimersAsync();
     expect(fetchState).toHaveBeenCalledTimes(3);
-    expect(onFailure).toHaveBeenLastCalledWith(true);
+    expect(onFailure).toHaveBeenCalledExactlyOnceWith(true);
+    expect(settled).toHaveBeenCalledTimes(1);
 
     fetchState.mockResolvedValueOnce(Response.json({ lanes: [] }));
     void refresher.refresh();
@@ -131,11 +165,62 @@ describe("brand state refresh", () => {
     expect(onFailure).toHaveBeenLastCalledWith(false);
   });
 
+  it("reports a non-retryable error after one read", async () => {
+    fetchState.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    const refresh = refresher.refresh();
+    await vi.runAllTimersAsync();
+    await refresh;
+    expect(fetchState).toHaveBeenCalledTimes(1);
+    expect(onFailure).toHaveBeenCalledExactlyOnceWith(true);
+    expect(onState).not.toHaveBeenCalled();
+  });
+
+  it("keeps the acknowledged chat turn through terminal failure and reconciles it by ID on recovery", async () => {
+    const sent: Message = {
+      id: "user", conversationId: "chat", role: "user", authorId: "owner",
+      content: "Tell me what's next", attachments: {}, createdAt: new Date(0),
+    };
+    const reply: Message = {
+      ...sent, id: "reply", role: "assistant", authorId: null,
+      content: "Start with a market snapshot", attachments: { chips: ["Show me"] }, createdAt: new Date(1),
+    };
+    const initial = { messages: [] } as unknown as BrandState;
+    let view = reconcileChatMessages(initial, [sent, reply]);
+    onState.mockImplementation((snapshot: BrandState) => {
+      view = reconcileChatMessages(snapshot, view.pendingChatMessages);
+    });
+    fetchState.mockImplementation(async () => new Response(null, { status: 503 }));
+
+    const afterChat = refresher.refresh();
+    await vi.runAllTimersAsync();
+    await afterChat;
+    expect(onFailure).toHaveBeenLastCalledWith(true);
+    expect(view.state.messages).toEqual([sent, reply]);
+
+    fetchState.mockResolvedValueOnce(Response.json({ messages: [sent] }));
+    const stale = refresher.refresh();
+    await vi.runAllTimersAsync();
+    await stale;
+    expect(view.state.messages.map(({ id }) => id)).toEqual([sent.id, reply.id]);
+    expect(view.pendingChatMessages).toEqual([reply]);
+
+    const persistedReply = { ...reply, attachments: { chips: ["Start the snapshot"] } };
+    fetchState.mockResolvedValueOnce(Response.json({ messages: [sent, persistedReply] }));
+    const recovered = refresher.refresh();
+    await vi.runAllTimersAsync();
+    await recovered;
+    expect(onFailure).toHaveBeenLastCalledWith(false);
+    expect(view.state.messages.map(({ id }) => id)).toEqual([sent.id, reply.id]);
+    expect(view.state.messages[1].attachments).toEqual(persistedReply.attachments);
+    expect(view.pendingChatMessages).toEqual([]);
+  });
+
   it("cancels a scheduled retry on disposal", async () => {
     fetchState.mockResolvedValueOnce(new Response(null, { status: 503 }));
-    void refresher.refresh();
+    const refresh = refresher.refresh();
     await vi.advanceTimersByTimeAsync(120);
     refresher.dispose();
+    await refresh;
     await vi.runAllTimersAsync();
     expect(fetchState).toHaveBeenCalledTimes(1);
   });
@@ -145,10 +230,11 @@ describe("brand state refresh", () => {
     fetchState.mockReturnValueOnce(response.promise);
     const refresh = refresher.refresh();
     await vi.runAllTimersAsync();
+    const queued = refresher.refresh();
     const signal = fetchState.mock.calls[0][1]?.signal;
 
     refresher.dispose();
-    await refresh;
+    await Promise.all([refresh, queued]);
     expect(signal?.aborted).toBe(true);
     response.resolve(Response.json({ lanes: [] }));
     await vi.runAllTimersAsync();
