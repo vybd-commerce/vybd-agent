@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { redirectUriAllowed, validRedirectUri, verifyPkce } from "@/lib/oauth";
-import { ALL_SCOPES, BRAND_SCOPES, parseScopes } from "@/lib/scopes";
+import { ALL_SCOPES, BRAND_SCOPES, narrowScopes, parseRequestedScopes, parseStoredScopes } from "@/lib/scopes";
 import { findTool, toolAllowed, TOOLS, toolsFor } from "@/lib/tools";
 
 describe("PKCE", () => {
@@ -48,13 +48,29 @@ describe("loopback redirect ports", () => {
 
 describe("scopes", () => {
   it("keeps known scopes in a stable order and drops unknown ones", () => {
-    expect(parseScopes("jobs:approve brand:read openid")).toEqual(["brand:read", "jobs:approve"]);
-    expect(parseScopes("work")).toEqual(["work"]);
+    expect(parseRequestedScopes("jobs:approve brand:read openid")).toEqual(["brand:read", "jobs:approve"]);
+    expect(parseRequestedScopes("vybd")).toEqual(BRAND_SCOPES);
   });
 
-  it("treats legacy, empty and unrecognised requests as all brand scopes", () => {
-    for (const raw of [null, undefined, "", "vybd", "offline_access"]) expect(parseScopes(raw)).toEqual(BRAND_SCOPES);
-    expect(parseScopes("vybd work")).toEqual([...BRAND_SCOPES, "work"]);
+  it("gives a new request with no known scope brand:read only", () => {
+    for (const raw of [null, undefined, "", "openid offline_access", "brand:reed", "work"]) {
+      expect(parseRequestedScopes(raw)).toEqual(["brand:read"]);
+    }
+  });
+
+  it("treats legacy and empty stored scopes as all brand scopes", () => {
+    for (const raw of [null, undefined, "", "vybd"]) expect(parseStoredScopes(raw)).toEqual(BRAND_SCOPES);
+    expect(parseStoredScopes("brand:read")).toEqual(["brand:read"]);
+  });
+
+  it("narrows on refresh but never widens", () => {
+    expect(narrowScopes("brand:read", BRAND_SCOPES)).toEqual(["brand:read"]);
+    expect(narrowScopes("brand:read brand:write", ["brand:read"])).toBeNull();
+    expect(narrowScopes("openid", BRAND_SCOPES)).toBeNull();
+  });
+
+  it("offers only scopes that unlock at least one tool", () => {
+    for (const s of ALL_SCOPES) expect(TOOLS.some((t) => t.scope === s)).toBe(true);
   });
 
   it("declares a known scope on every tool", () => {
@@ -67,5 +83,7 @@ describe("scopes", () => {
     expect(toolAllowed(update, ["brand:write"])).toBe(true);
     expect(toolAllowed(update, undefined)).toBe(true);
     expect(toolsFor("mcp", ["brand:read"]).every((t) => t.scope === "brand:read")).toBe(true);
+    expect(toolsFor("mcp", undefined)).toEqual([]);
+    expect(toolsFor("web", undefined).length).toBeGreaterThan(0);
   });
 });

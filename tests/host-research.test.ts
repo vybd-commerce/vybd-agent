@@ -5,6 +5,7 @@ import { createBrand } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
 import { approveJob, claimNextAgentJob, getJob, quoteJob } from "@/lib/services/jobs";
 import { runTool } from "@/lib/tools";
+import { BRAND_SCOPES } from "@/lib/scopes";
 
 let ctx: Ctx;
 let other: Ctx;
@@ -27,7 +28,7 @@ describe("market snapshot on the founder's assistant", () => {
   it("hands the research to the MCP client and delivers what it submits", async () => {
     const brand = await createBrand(ctx, { name: "Rootwell" });
     const quoted = await quoteJob(ctx, brand.id, "market_snapshot");
-    const approved = await runTool("approve_job", { jobId: quoted.id }, { ctx, surface: "mcp" });
+    const approved = await runTool("approve_job", { jobId: quoted.id }, { ctx, surface: "mcp", scopes: BRAND_SCOPES });
     expect(approved.ok).toBe(true);
     const task = (approved as { result: { researchTask?: { instructions: string; resultSchema: object } } }).result.researchTask;
     expect(task?.instructions).toContain("submit_job_result");
@@ -43,16 +44,16 @@ describe("market snapshot on the founder's assistant", () => {
     expect((await runTool("submit_job_result", { jobId: quoted.id, result: {} }, { ctx, surface: "web" })).ok).toBe(false);
 
     // Strangers can't deliver it; a bad result comes back as a fixable error.
-    expect((await runTool("submit_job_result", { jobId: quoted.id, result: DEMO_SNAPSHOT }, { ctx: other, surface: "mcp" })).ok).toBe(false);
-    const bad = await runTool("submit_job_result", { jobId: quoted.id, result: { competitors: [] } }, { ctx, surface: "mcp" });
+    expect((await runTool("submit_job_result", { jobId: quoted.id, result: DEMO_SNAPSHOT }, { ctx: other, surface: "mcp", scopes: BRAND_SCOPES })).ok).toBe(false);
+    const bad = await runTool("submit_job_result", { jobId: quoted.id, result: { competitors: [] } }, { ctx, surface: "mcp", scopes: BRAND_SCOPES });
     expect(bad.ok).toBe(false);
 
-    const good = await runTool("submit_job_result", { jobId: quoted.id, result: DEMO_SNAPSHOT }, { ctx, surface: "mcp" });
+    const good = await runTool("submit_job_result", { jobId: quoted.id, result: DEMO_SNAPSHOT }, { ctx, surface: "mcp", scopes: BRAND_SCOPES });
     expect(good.ok).toBe(true);
     expect((await getJob(ctx, quoted.id)).status).toBe("delivered");
 
     // Only once.
-    expect((await runTool("submit_job_result", { jobId: quoted.id, result: DEMO_SNAPSHOT }, { ctx, surface: "mcp" })).ok).toBe(false);
+    expect((await runTool("submit_job_result", { jobId: quoted.id, result: DEMO_SNAPSHOT }, { ctx, surface: "mcp", scopes: BRAND_SCOPES })).ok).toBe(false);
   });
 
   it("leaves jobs without a research task to the worker", async () => {

@@ -16,7 +16,10 @@ import type { Scope } from "@/lib/scopes";
  * and the MCP server exposes the same names, schemas and handlers to Claude, ChatGPT or any agent.
  */
 export type ToolSurface = "web" | "mcp";
-/** `scopes` is set for OAuth callers (MCP); undefined means the signed-in web app, which may call anything. */
+/**
+ * `scopes` is what an OAuth caller's token grants. Only the signed-in web app may leave it out and call anything;
+ * an MCP call without scopes is granted nothing.
+ */
 export type ToolContext = { ctx: Ctx; surface: ToolSurface; scopes?: readonly Scope[] };
 
 type ToolDef<S extends z.ZodObject, R> = {
@@ -302,10 +305,14 @@ export function toolAllowed(tool: { scope: Scope }, scopes?: readonly Scope[]) {
   return !scopes || scopes.includes(tool.scope);
 }
 
-/** Tools for a surface, narrowed to what the caller's scopes allow when given. */
+/** Scopes to check for a call. Fails closed: only the web surface runs without scopes. */
+const effectiveScopes = (surface: ToolSurface, scopes?: readonly Scope[]) => (surface === "web" ? scopes : (scopes ?? []));
+
+/** Tools for a surface, narrowed to what the caller's scopes allow. */
 export function toolsFor(surface: ToolSurface, scopes?: readonly Scope[]) {
+  const granted = effectiveScopes(surface, scopes);
   return TOOLS.filter(
-    (t) => (!("surfaces" in t) || !t.surfaces || (t.surfaces as ToolSurface[]).includes(surface)) && toolAllowed(t, scopes),
+    (t) => (!("surfaces" in t) || !t.surfaces || (t.surfaces as ToolSurface[]).includes(surface)) && toolAllowed(t, granted),
   );
 }
 
@@ -313,8 +320,11 @@ export function toolsFor(surface: ToolSurface, scopes?: readonly Scope[]) {
 export async function runTool(name: string, rawInput: unknown, tc: ToolContext) {
   const def = findTool(name, tc.surface);
   if (!def) return { ok: false as const, error: `Unknown tool ${name}` };
-  if (!toolAllowed(def, tc.scopes)) {
-    return { ok: false as const, error: `${name} needs the ${def.scope} permission, which this connection wasn't granted. Ask the founder to reconnect and allow it.` };
+  if (!toolAllowed(def, effectiveScopes(tc.surface, tc.scopes))) {
+    return {
+      ok: false as const,
+      error: `${name} needs the ${def.scope} permission, which this connection doesn't have. Reconnecting won't add it: the connector must be set up to request the ${def.scope} scope. Suggest the founder do this in the Vybd web app instead.`,
+    };
   }
   const parsed = def.input.safeParse(rawInput);
   if (!parsed.success) return { ok: false as const, error: `Invalid input: ${z.prettifyError(parsed.error)}` };

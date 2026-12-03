@@ -310,6 +310,12 @@ describe("MCP scopes", () => {
     expect(names).not.toContain("create_brand");
   });
 
+  it("offers a brand:read token only the prompts it can carry out, and tells it it's read-only", async () => {
+    const prompts = (await reader.listPrompts()).prompts.map((p) => p.name);
+    expect(prompts).toEqual(["brand_status"]);
+    expect(reader.getInstructions()).toContain("read-only");
+  });
+
   it("refuses update_brand_brief from a brand:read token and leaves the brief unchanged", async () => {
     const before = JSON.parse(text(await reader.callTool({ name: "get_brand_brief", arguments: { brandId } })));
     const res = await reader.callTool({ name: "update_brand_brief", arguments: { brandId, fields: { price: "$12" } } });
