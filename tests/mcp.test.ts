@@ -5,6 +5,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { eq } from "drizzle-orm";
 import { db, schema, sql } from "@/db";
 import { createMcpServer } from "@/lib/mcp/server";
+import { ALL_SCOPES, type Scope } from "@/lib/scopes";
 import { createBrand } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
 import { latestConversation } from "@/lib/services/conversations";
@@ -24,8 +25,8 @@ async function activity(brandId: string) {
   return rows.filter((m) => m.attachments.mcpActivity);
 }
 
-async function connect(ctx: Ctx, clientName?: string) {
-  const server = createMcpServer(ctx, { clientName });
+async function connect(ctx: Ctx, clientName?: string, scopes: readonly Scope[] = ALL_SCOPES) {
+  const server = createMcpServer(ctx, { clientName, scopes });
   const [a, b] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test", version: "1.0.0" });
   clients.push(client);
@@ -287,5 +288,52 @@ describe("MCP server", () => {
     expect(summaries).toContain(`Quoted ${job.title} · ${job.price}`);
     expect(summaries.some((s) => s.startsWith(`Approved ${job.title}`))).toBe(true);
     expect(summaries).toContain("Published the share page");
+  });
+});
+
+describe("MCP scopes", () => {
+  let brandId: string;
+  let reader: Client;
+
+  beforeAll(async () => {
+    const brand = JSON.parse(text(await client.callTool({ name: "create_brand", arguments: { name: "Scoped" } })));
+    brandId = brand.id;
+    reader = await connect({ userId, role: "user" }, "Read-only agent", ["brand:read"]);
+  });
+
+  it("lists only the tools a brand:read token may call", async () => {
+    const names = (await reader.listTools()).tools.map((t) => t.name);
+    expect(names).toContain("get_brand_brief");
+    expect(names).toContain("list_lanes");
+    expect(names).not.toContain("update_brand_brief");
+    expect(names).not.toContain("approve_job");
+    expect(names).not.toContain("create_brand");
+  });
+
+  it("offers a brand:read token only the prompts it can carry out, and tells it it's read-only", async () => {
+    const prompts = (await reader.listPrompts()).prompts.map((p) => p.name);
+    expect(prompts).toEqual(["brand_status"]);
+    expect(reader.getInstructions()).toContain("read-only");
+  });
+
+  it("refuses update_brand_brief from a brand:read token and leaves the brief unchanged", async () => {
+    const before = JSON.parse(text(await reader.callTool({ name: "get_brand_brief", arguments: { brandId } })));
+    const res = await reader.callTool({ name: "update_brand_brief", arguments: { brandId, fields: { price: "$12" } } });
+    expect(res.isError).toBe(true);
+    const after = JSON.parse(text(await reader.callTool({ name: "get_brand_brief", arguments: { brandId } })));
+    expect(after.version).toBe(before.version);
+  });
+
+  it("lets a brand:write token quote but not approve without jobs:approve", async () => {
+    const writer = await connect({ userId, role: "user" }, "Writer", ["brand:read", "brand:write"]);
+    await writer.callTool({
+      name: "update_brand_brief",
+      arguments: { brandId, fields: { oneLiner: "Scoped soap", customer: "Testers", positioning: "Least privilege" } },
+    });
+    const quoted = await writer.callTool({ name: "quote_job", arguments: { brandId, type: "market_snapshot" } });
+    expect(quoted.isError).not.toBe(true);
+    const job = JSON.parse(text(quoted));
+    const approved = await writer.callTool({ name: "approve_job", arguments: { jobId: job.id } });
+    expect(approved.isError).toBe(true);
   });
 });

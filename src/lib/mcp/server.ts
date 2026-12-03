@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { INTERVIEW_SCRIPT, JOBS_GUIDE } from "@/lib/agent/prompts";
 import { BRIEF_LABELS, type BriefFieldKey } from "@/lib/brief";
+import { BRAND_SCOPES, type Scope } from "@/lib/scopes";
 import type { Ctx } from "@/lib/services/context";
 import { logAgentActivity } from "@/lib/services/conversations";
 import { appUrl } from "@/lib/stripe";
@@ -17,8 +18,26 @@ The founder can open any brand in the Vybd web app at ${appUrl()}/brands/<brandI
 
 End every reply with one suggested next step the founder can say yes to. Once the brief is usable, offer: a market snapshot, a feedback page (create_share_page), finding suppliers, or inviting a friend to build it together (invite_member).`;
 
-export function interviewPrompt(idea?: string) {
-  return `${MCP_PREAMBLE}
+/** The preamble, with a note on what this connection can't do so the agent doesn't plan around tools it can't see. */
+export function mcpPreamble(scopes: readonly Scope[]) {
+  const web = `${appUrl()}/brands/<brandId>`;
+  const limits: string[] = [];
+  if (!scopes.includes("brand:read")) {
+    limits.push("This connection can't read brands, briefs or jobs; only use the tools you've been given.");
+  }
+  if (!scopes.includes("brand:write")) {
+    limits.push(
+      `This connection is read-only for brands: skip any step above that creates or changes something (create_brand, update_brand_brief, quote_job, submit_job_result, create_share_page, invite_member, lanes and tasks). When the founder wants a change, send them to ${web}.`,
+    );
+  }
+  if (!scopes.includes("jobs:approve")) {
+    limits.push(`This connection can't approve jobs. After a quote, send the founder to ${web} to approve it there.`);
+  }
+  return limits.length ? `${MCP_PREAMBLE}\n\nPermissions: ${limits.join(" ")}` : MCP_PREAMBLE;
+}
+
+export function interviewPrompt(idea?: string, scopes: readonly Scope[] = BRAND_SCOPES) {
+  return `${mcpPreamble(scopes)}
 
 ${INTERVIEW_SCRIPT}
 
@@ -109,20 +128,26 @@ export function activityLine(tool: string, args: unknown, result: unknown): { br
   }
 }
 
-/** Build an MCP server bound to one signed-in user. Tools are the same table the web agent uses. */
-export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null } = {}) {
+/**
+ * Build an MCP server bound to one signed-in user. Tools are the same table the web agent uses,
+ * narrowed to the token's scopes: tools it can't call aren't listed, and runTool refuses them anyway.
+ */
+export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null; scopes: readonly Scope[] }) {
   const client = opts.clientName?.trim() || "an AI agent";
+  const { scopes } = opts;
+  const preamble = mcpPreamble(scopes);
+  const has = (...needed: Scope[]) => needed.every((s) => scopes.includes(s));
   const server = new McpServer(
     { name: "vybd", version: "1.0.0" },
-    { instructions: MCP_PREAMBLE },
+    { instructions: preamble },
   );
 
-  for (const tool of toolsFor("mcp")) {
+  for (const tool of toolsFor("mcp", scopes)) {
     server.registerTool(
       tool.name,
       { description: tool.description, inputSchema: tool.input },
       async (args: unknown) => {
-        const res = await runTool(tool.name, args, { ctx, surface: "mcp" });
+        const res = await runTool(tool.name, args, { ctx, surface: "mcp", scopes });
         if (!res.ok) return { content: [{ type: "text" as const, text: res.error }], isError: true };
         const activity = "writes" in tool && tool.writes ? activityLine(tool.name, args, res.result) : null;
         if (activity) {
@@ -142,7 +167,8 @@ export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null } =
     );
   }
 
-  server.registerPrompt(
+  // Register only the prompts whose steps this token can carry out.
+  if (has("brand:read", "brand:write")) server.registerPrompt(
     "start_brand_interview",
     {
       title: "Start a Vybd brand interview",
@@ -150,11 +176,11 @@ export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null } =
       argsSchema: { idea: z.string().optional().describe("The idea in the founder's own words") },
     },
     ({ idea }) => ({
-      messages: [{ role: "user", content: { type: "text", text: interviewPrompt(idea) } }],
+      messages: [{ role: "user", content: { type: "text", text: interviewPrompt(idea, scopes) } }],
     }),
   );
 
-  server.registerPrompt(
+  if (has("brand:read")) server.registerPrompt(
     "brand_status",
     {
       title: "Where is my brand?",
@@ -167,7 +193,7 @@ export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null } =
           role: "user",
           content: {
             type: "text",
-            text: `${MCP_PREAMBLE}
+            text: `${preamble}
 
 Give me a short status of ${brand ? `my brand "${brand}"` : "my most recent brand"}: call list_brands, then get_brand_brief and list_jobs for it. Reply in under 120 words: what the brief says in one line, which fields are missing, what jobs are running or done, and the one next step you'd take. End with the web link ${appUrl()}/brands/<brandId>.`,
           },
@@ -176,7 +202,7 @@ Give me a short status of ${brand ? `my brand "${brand}"` : "my most recent bran
     }),
   );
 
-  server.registerPrompt(
+  if (has("brand:read", "brand:write", "jobs:approve")) server.registerPrompt(
     "run_market_snapshot",
     {
       title: "Run a market snapshot",
@@ -189,7 +215,7 @@ Give me a short status of ${brand ? `my brand "${brand}"` : "my most recent bran
           role: "user",
           content: {
             type: "text",
-            text: `${MCP_PREAMBLE}
+            text: `${preamble}
 
 Run a market snapshot for ${brand ? `my brand "${brand}"` : "my most recent brand"}. Steps: list_brands, get_brand_brief (if it isn't usable yet, ask me the missing questions first), quote_job with type market_snapshot, then approve_job (I approve). If the job returns researchTask, do that research yourself with web search and call submit_job_result. If it's rejected, fix and resubmit. Finish with the open lane in one sentence and the web link.`,
           },
