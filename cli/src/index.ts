@@ -288,7 +288,7 @@ async function jobs(ref?: string) {
 }
 
 async function quote(type?: string) {
-  if (!type) fail("Usage: vybd quote <market_snapshot|find_suppliers|brand_research> [--brand=name]");
+  if (!type) fail("Usage: vybd quote <market_snapshot|customer_research|find_suppliers|brand_research> [--brand=name]");
   const b = await resolveBrand(process.argv.find((a) => a.startsWith("--brand="))?.slice(8));
   const j = await call<Job & { deliverable: string; etaDays: number }>("quote_job", { brandId: b.id, type });
   out(`${j.title} for ${b.name}: ${j.price}, about ${j.etaDays} day(s).\n${j.deliverable}\nApprove with: vybd approve ${j.id}`, j);
@@ -301,7 +301,7 @@ async function approve(jobId?: string) {
   if (j.checkoutUrl) lines.push(`Pay to start: ${j.checkoutUrl}`);
   if (j.researchTask) {
     lines.push(
-      "This job runs in your AI assistant. In Claude Code or Codex (with Vybd connected) say: run my market snapshot.",
+      `This job runs in your AI assistant. In Claude Code or Codex (with Vybd connected) say: run my ${j.title.toLowerCase()}.`,
       "Not connected yet? Run `vybd install claude` or `vybd install codex`.",
     );
   }
@@ -345,7 +345,7 @@ const HELP = `vybd ${VERSION} · ${SERVER}
   vybd brief set k=v ... [--brand=name]
                                  Update brief fields (JSON for lists: channels='["Shopify"]')
   vybd jobs [brand]              List jobs
-  vybd quote <type> [--brand=name]  Quote market_snapshot, find_suppliers or brand_research
+  vybd quote <type> [--brand=name]  Quote market_snapshot, customer_research, find_suppliers or brand_research
   vybd approve <jobId>           Approve a quoted job
   vybd open [brand]              Open the brand in the web app
 

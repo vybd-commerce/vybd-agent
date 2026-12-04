@@ -3,6 +3,7 @@ import { desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db, schema } from "@/db";
 import { BRIEF_FIELDS, type BriefFieldKey, type BriefFields } from "@/lib/brief";
+import type { SharePageFeedback } from "@/lib/jobs/types";
 import { appUrl } from "@/lib/stripe";
 import type { Ctx } from "./context";
 import { NotFoundError } from "./context";
@@ -77,16 +78,45 @@ export async function submitFeedback(
   await emitBrandEvent(brand.id, { type: "feedback" });
 }
 
-/** Aggregated responses: counts by answer, plus recent comments and price answers. */
-export async function getFeedback(ctx: Ctx, brandId: string) {
-  const brand = await getBrand(ctx, brandId);
-  const rows = await db
+type FeedbackRow = typeof schema.feedback.$inferSelect;
+
+async function loadFeedbackRows(brandId: string) {
+  return db
     .select()
     .from(schema.feedback)
     .where(eq(schema.feedback.brandId, brandId))
     .orderBy(desc(schema.feedback.createdAt));
+}
+
+function countByWouldBuy(rows: FeedbackRow[]) {
   const counts = { yes: 0, maybe: 0, no: 0 };
   for (const r of rows) counts[r.wouldBuy]++;
+  return counts;
+}
+
+/** Share-page feedback formatted for research jobs; excludes team test responses. */
+export async function getBrandFeedbackForResearch(brandId: string): Promise<SharePageFeedback | null> {
+  const brand = await db.query.brands.findFirst({ where: eq(schema.brands.id, brandId) });
+  if (!brand) return null;
+  const customerRows = (await loadFeedbackRows(brandId)).filter((r) => !r.fromTeam);
+  if (customerRows.length === 0) return null;
+  return {
+    shareUrl: shareUrl(brand.slug),
+    total: customerRows.length,
+    counts: countByWouldBuy(customerRows),
+    priceAnswers: customerRows.map((r) => r.priceAnswer).filter((p): p is string => Boolean(p)).slice(0, 30),
+    comments: customerRows
+      .filter((r) => r.comment)
+      .slice(0, 30)
+      .map((r) => ({ wouldBuy: r.wouldBuy, comment: r.comment! })),
+  };
+}
+
+/** Aggregated responses: counts by answer, plus recent comments and price answers. */
+export async function getFeedback(ctx: Ctx, brandId: string) {
+  const brand = await getBrand(ctx, brandId);
+  const rows = await loadFeedbackRows(brandId);
+  const counts = countByWouldBuy(rows);
   // What the Brand Score counts: no team answers, and only the latest answer per responder (rows are newest first).
   const seen = new Set<string>();
   const counted = { total: 0, yes: 0 };

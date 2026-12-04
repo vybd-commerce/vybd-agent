@@ -28,6 +28,18 @@ export type DeliveryForm = {
   extraFields: DeliveryField[]; // dotted paths, e.g. "priceBand.low"
 };
 
+export type SharePageFeedback = {
+  shareUrl: string;
+  total: number;
+  counts: { yes: number; maybe: number; no: number };
+  priceAnswers: string[];
+  comments: { wouldBuy: "yes" | "maybe" | "no"; comment: string }[];
+};
+
+export type ResearchTaskContext = {
+  feedback?: SharePageFeedback | null;
+};
+
 export type ResearchTask = {
   instructions: string;
   brief: string;
@@ -59,7 +71,7 @@ export type JobTypeDef<Spec = Record<string, unknown>, Result = Record<string, u
   statusStep: Partial<Record<JobStatus, string>>;
   deliveryForm: DeliveryForm;
   /** Same work as `run`, handed to the founder's own assistant when there is no server-side model. */
-  researchTask?: (spec: Spec) => ResearchTask;
+  researchTask?: (spec: Spec, context?: ResearchTaskContext) => ResearchTask;
   /** Agent part of the work. Absent for operator-only jobs. */
   run?: (spec: Spec, helpers: AgentRunHelpers) => Promise<Result>;
   /** Chat summary and proposed brief edits posted when the job is delivered. */

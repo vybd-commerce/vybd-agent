@@ -5,7 +5,7 @@ import { JOB_TYPE_KEYS, jobType } from "@/lib/jobs/registry";
 import { createBrand, listBrands } from "@/lib/services/brands";
 import { getBrandBrief, updateBrandBrief, type BriefSource } from "@/lib/services/brief";
 import type { Ctx } from "@/lib/services/context";
-import { createSharePage, getFeedback } from "@/lib/services/feedback";
+import { createSharePage, getBrandFeedbackForResearch, getFeedback } from "@/lib/services/feedback";
 import { getOrCreateInvite } from "@/lib/services/invites";
 import { approveJob, getJob, listJobs, quoteJob, submitHostResult, type JobView } from "@/lib/services/jobs";
 import { addLaneTask, claimLane, listLanes, releaseLane, setLaneTaskDone } from "@/lib/services/lanes";
@@ -48,9 +48,12 @@ function sourceFor(surface: ToolSurface): BriefSource {
 }
 
 /** Strip internals the model doesn't need (events can be long). */
-function summarizeJob(job: JobView, surface: ToolSurface = "web") {
+async function summarizeJob(job: JobView, surface: ToolSurface = "web", opts: { includeTask?: boolean } = {}) {
   const def = jobType(job.type);
-  const task = surface === "mcp" && job.awaitingHost && def.researchTask ? def.researchTask(job.spec as never) : null;
+  const wantTask = (opts.includeTask ?? true) && surface === "mcp" && job.awaitingHost && def.researchTask;
+  const task = wantTask
+    ? def.researchTask!(job.spec as never, { feedback: await getBrandFeedbackForResearch(job.brandId) })
+    : null;
   return {
     id: job.id,
     brandId: job.brandId,
@@ -129,7 +132,7 @@ export const TOOLS = [
   tool({
     name: "quote_job",
     writes: true,
-    description: `Quote a unit of work for the brand. Creates a quoted job with price, ETA and who fulfils it; nothing is charged until the founder approves. Types: market_snapshot (${jobType("market_snapshot").deliverable}), find_suppliers (${jobType("find_suppliers").deliverable}), brand_research (${jobType("brand_research").deliverable}). Fill the spec from the brief; anything omitted is drafted from the brief.`,
+    description: `Quote a unit of work for the brand. Creates a quoted job with price, ETA and who fulfils it; nothing is charged until the founder approves. Types: market_snapshot (${jobType("market_snapshot").deliverable}), customer_research (${jobType("customer_research").deliverable}), find_suppliers (${jobType("find_suppliers").deliverable}), brand_research (${jobType("brand_research").deliverable}). Fill the spec from the brief; anything omitted is drafted from the brief.`,
     input: z.object({
       brandId,
       type: jobTypeEnum,
@@ -137,7 +140,7 @@ export const TOOLS = [
         .record(z.string(), z.unknown())
         .optional()
         .describe(
-          "market_snapshot: {market, notes}. find_suppliers: {products[], materials, moq, targetUnitCost, regions[], mustHaves[], notes}. brand_research: {}.",
+          "market_snapshot: {market, notes}. customer_research: {market, notes}. find_suppliers: {products[], materials, moq, targetUnitCost, regions[], mustHaves[], notes}. brand_research: {}.",
         ),
     }),
     brandScoped: true,
@@ -151,7 +154,7 @@ export const TOOLS = [
     input: z.object({ jobId: z.string().uuid() }),
     handler: async (args, { ctx, surface }) => {
       const { job, checkoutUrl } = await approveJob(ctx, args.jobId);
-      return { ...summarizeJob(job, surface), checkoutUrl };
+      return { ...(await summarizeJob(job, surface)), checkoutUrl };
     },
   }),
   tool({
@@ -172,7 +175,7 @@ export const TOOLS = [
     surfaces: ["mcp"],
     handler: async (args, { ctx }) => {
       const job = await submitHostResult(ctx, args.jobId, args.result);
-      return { ...summarizeJob(job, "mcp"), delivered: true, appUrl: `${appUrl()}/brands/${job.brandId}?job=${job.id}` };
+      return { ...(await summarizeJob(job, "mcp")), delivered: true, appUrl: `${appUrl()}/brands/${job.brandId}?job=${job.id}` };
     },
   }),
   tool({
@@ -181,14 +184,16 @@ export const TOOLS = [
     input: z.object({ brandId }),
     brandScoped: true,
     handler: async (args, { ctx, surface }) =>
-      (await listJobs(ctx, args.brandId)).map((j) => ({
-        ...summarizeJob(j, surface),
-        researchTask: undefined,
-        runsOnYou: surface === "mcp" && j.awaitingHost ? "Call get_job for the research task." : undefined,
-        result: undefined,
-        messages: undefined,
-        hasResult: Boolean(j.result),
-      })),
+      Promise.all(
+        (await listJobs(ctx, args.brandId)).map(async (j) => ({
+          ...(await summarizeJob(j, surface, { includeTask: false })),
+          researchTask: undefined,
+          runsOnYou: surface === "mcp" && j.awaitingHost ? "Call get_job for the research task." : undefined,
+          result: undefined,
+          messages: undefined,
+          hasResult: Boolean(j.result),
+        })),
+      ),
   }),
   tool({
     name: "create_share_page",
