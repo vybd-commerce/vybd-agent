@@ -16,7 +16,7 @@ export default async function BrandPage({ params }: PageProps<"/brands/[id]">) {
   const initial = JSON.parse(JSON.stringify(state));
   return (
     <Suspense>
-      <BrandWorkspace key={id} initial={initial} />
+      <BrandWorkspace initial={initial} />
     </Suspense>
   );
 }

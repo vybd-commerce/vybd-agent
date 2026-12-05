@@ -81,6 +81,10 @@ export async function getOwnedBrand(ctx: Ctx, brandId: string): Promise<Brand> {
 
 export type Member = { userId: string; name: string | null; email: string | null; image: string | null; role: "owner" | "member" };
 
+export function memberName({ name, email }: Pick<Member, "name" | "email">) {
+  return name?.trim() || email?.split("@")[0]?.trim() || "Member";
+}
+
 /** Everyone on the brand, owner first, then by join date. */
 export async function listMembers(brandId: string): Promise<Member[]> {
   const rows = await db
