@@ -154,9 +154,12 @@ async function issueTokens(clientId: string, userId: string, scope: string | nul
 
 type TokenError = { error: string; error_description?: string };
 
-function checkClientSecret(client: { secretHash: string | null }, secret: string | null): boolean {
+export function checkClientSecret(client: { secretHash: string | null }, secret: string | null): boolean {
   if (!client.secretHash) return true;
-  return Boolean(secret) && sha256(secret!) === client.secretHash;
+  if (!secret) return false;
+  const a = Buffer.from(sha256(secret));
+  const b = Buffer.from(client.secretHash);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 export async function exchangeToken(params: URLSearchParams, basicAuth: { id: string; secret: string } | null): Promise<TokenError | Awaited<ReturnType<typeof issueTokens>>> {
