@@ -143,7 +143,7 @@ describe("withGaps", () => {
         lane("product", null, [{ done: true, createdAt: old }]),
         lane("sourcing", null, [{ done: false, createdAt: fresh }]),
       ],
-      now,
+      { shared: true, now },
     );
     expect(lanes.map((l) => [l.key, l.needsOwner])).toEqual([
       ["positioning", false],
@@ -151,7 +151,7 @@ describe("withGaps", () => {
       ["product", true],
       ["sourcing", true],
     ]);
-    expect(withGaps("source", [lane("research", null), lane("sourcing", null)], now).map((l) => l.needsOwner)).toEqual([false, true]);
+    expect(withGaps("source", [lane("research", null), lane("sourcing", null)], { shared: true, now }).map((l) => l.needsOwner)).toEqual([false, true]);
   });
 
   it("marks open tasks in owned lanes stalled after STALLED_DAYS", () => {
@@ -165,14 +165,27 @@ describe("withGaps", () => {
         ]),
         lane("sourcing", null, [{ done: false, createdAt: old }]),
       ],
-      now,
+      { shared: true, now },
     );
     expect(owned.tasks.map((t) => t.stalled)).toEqual([true, false, false]);
     expect(unowned.tasks[0].stalled).toBe(false);
     expect(STALLED_DAYS).toBe(7);
   });
 
-  it("listLanes reads the brand's stage", async () => {
+  it("finds no gaps on a solo founder's brand", () => {
+    const [unowned, owned] = withGaps(
+      "brief",
+      [lane("positioning", null), lane("product", "u1", [{ done: false, createdAt: old }])],
+      { shared: false, now },
+    );
+    expect(unowned.needsOwner).toBe(false);
+    expect(owned.tasks[0].stalled).toBe(false);
+  });
+
+  it("listLanes reads the brand's stage and team size", async () => {
+    const solo = await createBrand(owner, { name: "Solo lanes" });
+    expect((await listLanes(owner, solo.id)).some((l) => l.needsOwner)).toBe(false);
+
     const { brand, lanes } = await teamBrand();
     expect(lanes.filter((l) => l.needsOwner).map((l) => l.key)).toEqual(["positioning", "product"]);
     await db.update(schema.brands).set({ stage: "source" }).where(eq(schema.brands.id, brand.id));

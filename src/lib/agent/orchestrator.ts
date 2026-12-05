@@ -71,10 +71,27 @@ const OR_TOOLS: ORTool[] = TOOL_DEFS.map((t) => ({
   function: { name: t.name, description: t.description ?? "", parameters: t.input_schema },
 }));
 
+type Gap = { id: string; text: string; lane: string; task?: string };
+
+const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /**
- * The <brand_state> block for one turn. `raised` holds the gap lists already flagged in this conversation
- * (from earlier replies' attachments), so the "flag it once" rule is enforced here, not left to the model.
- * Returns the block and, when it asks the agent to flag gaps, the key to record on this turn's reply.
+ * Did this reply flag the gap? True when one sentence names the lane with ownership words ("Product lane
+ * still needs an owner"), or names the stalled task, or the lane with a stall word. A mention of "your
+ * product" alone doesn't count, so a reply that skipped the gap leaves it to be raised on the next turn.
+ */
+export function mentionsGap(reply: string, gap: Pick<Gap, "lane" | "task">) {
+  const lane = new RegExp(String.raw`\b${escape(gap.lane)}\b`, "i");
+  const cue = gap.task ? /\b(stall\w*|stuck|overdue|sitting|days|weeks?)\b/i : /\b(own\w*|claim\w*|lane|nobody|unassigned)\b/i;
+  return reply
+    .split(/(?<=[.!?\n])\s+/)
+    .some((s) => (gap.task && s.toLowerCase().includes(gap.task.toLowerCase())) || (lane.test(s) && cue.test(s)));
+}
+
+/**
+ * The <brand_state> block for one turn. `raised` holds the ids of gaps already flagged in this conversation
+ * (from earlier replies' attachments), so "flag each gap once" is enforced here, not left to the model.
+ * Returns the block and the gaps this turn asks the agent to flag.
  */
 async function brandState(ctx: Ctx, brandId: string, members: Member[], raised: Set<string>) {
   const [brief, jobs, feedback, lanes] = await Promise.all([
@@ -114,31 +131,36 @@ async function brandState(ctx: Ctx, brandId: string, members: Member[], raised: 
     const m = members.find((x) => x.userId === id);
     return m ? memberName(m) : "a former member";
   };
+  // listLanes already leaves needsOwner and stalled false on a solo founder's brand. Gaps already raised
+  // lose their marker and aren't named again below: restating them is what made models repeat them.
   const laneLines = lanes
     .map((l) => {
       const open = l.tasks.filter((t) => !t.done);
-      const shown = open.slice(0, 5).map((t) => `"${t.title}"${shared && t.stalled ? " (stalled)" : ""}`);
+      const shown = open.slice(0, 5).map((t) => `"${t.title}"${t.stalled && !raised.has(`task:${t.id}`) ? " (stalled)" : ""}`);
       const more = open.length > shown.length ? `, +${open.length - shown.length} more` : "";
-      return `- ${l.title}: ${owner(l.ownerId)}${shared && l.needsOwner ? " (needs an owner)" : ""}. Open tasks: ${shown.length ? shown.join(", ") + more : "none"}`;
+      const marker = l.needsOwner && !raised.has(`lane:${l.id}`) ? " (needs an owner)" : "";
+      return `- ${l.title}: ${owner(l.ownerId)}${marker}. Open tasks: ${shown.length ? shown.join(", ") + more : "none"}`;
     })
     .join("\n");
-  // Lanes split work between people; a solo founder owns everything, so gaps only count on a shared brand.
-  const unowned = lanes.filter((l) => l.needsOwner).map((l) => l.title);
-  const stalled = lanes.flatMap((l) => l.tasks.filter((t) => t.stalled).map((t) => `"${t.title}" in ${l.title} (${owner(l.ownerId)})`));
-  const gaps = [
-    unowned.length && `nobody owns ${unowned.join(", ")}`,
-    stalled.length && `stalled over ${STALLED_DAYS} days: ${stalled.join("; ")}`,
-  ].filter(Boolean);
-  const gapKey = gaps.join(". ");
-  const flagNow = shared && gaps.length > 0 && !raised.has(gapKey);
+  const gaps: Gap[] = lanes.flatMap((l) => [
+    ...(l.needsOwner ? [{ id: `lane:${l.id}`, text: `nobody owns ${l.title}`, lane: l.title }] : []),
+    ...l.tasks
+      .filter((t) => t.stalled)
+      .map((t) => ({ id: `task:${t.id}`, text: `"${t.title}" in ${l.title} (${owner(l.ownerId)}) open over ${STALLED_DAYS} days`, lane: l.title, task: t.title })),
+  ]);
+  const fresh = gaps.filter((g) => !raised.has(g.id));
+  const old = gaps.filter((g) => raised.has(g.id));
   // The instruction sits next to the data: weaker models follow it here and drop it when it's only in the system prompt.
   const gapLine = !shared
     ? "Gaps: not tracked for a solo founder."
     : !gaps.length
       ? "Gaps: none."
-      : flagNow
-        ? `Gaps: ${gapKey}. Not raised yet in this conversation: end your reply with one sentence about it (see Team gaps).`
-        : `Gaps: ${gapKey}. Already raised in this conversation: don't mention it again unless someone asks about lanes.`;
+      : [
+          fresh.length && `Gaps to raise now (not mentioned yet in this conversation; end your reply with one sentence about them, see Team gaps): ${fresh.map((g) => g.text).join("; ")}.`,
+          old.length && `${old.length} other ${old.length === 1 ? "gap was" : "gaps were"} already raised in this conversation: don't bring ${old.length === 1 ? "it" : "them"} up again unless someone asks who owns what.`,
+        ]
+          .filter(Boolean)
+          .join("\n");
   const text = `<brand_state>
 Brand: ${brief.name} (stage: ${brief.stage}, brief v${brief.version}, usable: ${brief.usable ? "yes" : "no"})
 ${fields}
@@ -156,7 +178,7 @@ ${gapLine}
 
 ${scoreLine}
 </brand_state>`;
-  return { text, gapsRaised: flagNow ? gapKey : undefined };
+  return { text, toRaise: fresh };
 }
 
 /**
@@ -205,7 +227,8 @@ export async function runChatTurn(opts: {
   const members = await listMembers(brandId);
   const rows = await listMessages(ctx, conversationId);
   const history = toHistory(rows, members);
-  const raised = new Set(rows.slice(-40).flatMap((m) => (m.attachments.gapsRaised ? [m.attachments.gapsRaised] : [])));
+  // Every reply in the conversation, not just the history window the model sees.
+  const raised = new Set(rows.flatMap((m) => m.attachments.gapsRaised ?? []));
   const state = await brandState(ctx, brandId, members, raised);
   const userMessage = await appendMessage(conversationId, { role: "user", content: opts.text, authorId: ctx.userId });
   emit({ type: "user_message", message: userMessage });
@@ -367,8 +390,9 @@ export async function runChatTurn(opts: {
     if (Object.keys(briefDiff).length) attachments.briefDiff = briefDiff;
     if (jobRefs.length) attachments.jobRefs = jobRefs;
     if (!text.trim() && Object.keys(attachments).length === 0) return null;
-    // Recorded only on a reply with text, so a failed turn doesn't count as having flagged the gap.
-    if (state.gapsRaised && text.trim()) attachments.gapsRaised = state.gapsRaised;
+    // Only gaps the reply actually mentions count as raised; the rest are asked for again next turn.
+    const flagged = state.toRaise.filter((g) => mentionsGap(text, g)).map((g) => g.id);
+    if (flagged.length) attachments.gapsRaised = flagged;
     return appendMessage(conversationId, { role: "assistant", content: text.trim(), attachments });
   }
 }

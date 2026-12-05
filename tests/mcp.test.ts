@@ -190,6 +190,27 @@ describe("MCP lane tools", () => {
     expect((await listLanes(owner, brandId))[1].tasks).toMatchObject([{ id: task.id, done: false, doneBy: null }]);
   });
 
+  it("reports stalled tasks and unowned lanes, and no gaps on a solo brand", async () => {
+    const { brandId, lanes } = await teamBrand();
+    await success(teammate, "claim_lane", { brandId, laneId: lanes[2].id }, "You own the Product lane.");
+    const task = await success<LaneTask>(founder, "add_task", { brandId, laneId: lanes[2].id, title: "Pick a dropper bottle" }, "Added “Pick a dropper bottle”.");
+    const eightDaysAgo = new Date(Date.now() - 8 * 86_400_000);
+    await db.update(schema.laneTasks).set({ createdAt: eightDaysAgo }).where(eq(schema.laneTasks.id, task.id));
+
+    type Listed = (Lane & { needsOwner: boolean; tasks: (LaneTask & { stalled: boolean })[] })[];
+    const listed = await success<Listed>(teammate, "list_lanes", { brandId }, "4 lanes, 1 claimed. Needs an owner: Positioning. 1 stalled task.");
+    expect(listed.map((l) => l.needsOwner)).toEqual([true, false, false, false]);
+    expect(listed[2].tasks).toMatchObject([{ id: task.id, stalled: true }]);
+
+    const status = await founder.getPrompt({ name: "brand_status", arguments: {} });
+    const text = (status.messages[0].content as { text: string }).text;
+    expect(text).toContain("list_lanes");
+    expect(text).toContain("tasks with stalled: true");
+
+    const solo = await createBrand(owner, { name: "Solo MCP" });
+    await success(founder, "list_lanes", { brandId: solo.id }, "4 lanes, 0 claimed.");
+  });
+
   it("accepts an uppercase brand UUID for all four lane mutations", async () => {
     const { brandId, lanes } = await teamBrand();
     const upperBrandId = brandId.toUpperCase();

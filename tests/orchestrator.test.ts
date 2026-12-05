@@ -2,10 +2,10 @@ import { afterAll, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { db, schema, sql } from "@/db";
-import { runChatTurn, type ChatEvent } from "@/lib/agent/orchestrator";
+import { mentionsGap, runChatTurn, type ChatEvent } from "@/lib/agent/orchestrator";
 import { streamCompletion } from "@/lib/openrouter";
 import { createBrand } from "@/lib/services/brands";
-import { ensureConversation } from "@/lib/services/conversations";
+import { appendMessage, ensureConversation } from "@/lib/services/conversations";
 import { acceptInvite, getOrCreateInvite } from "@/lib/services/invites";
 import { addLaneTask, claimLane, listLanes } from "@/lib/services/lanes";
 
@@ -133,21 +133,58 @@ it("puts lanes and the one unowned lane in brand_state, and the agent's callout 
   expect(state).toContain("- Research: unowned (needs an owner). Open tasks: none");
   expect(state).toContain("- Product: Priya. Open tasks: none");
   expect(state).toContain("- Sourcing: unowned. Open tasks: none");
-  expect(state).toContain("Gaps: nobody owns Research. Not raised yet in this conversation");
-  expect(events.at(-1)).toMatchObject({ type: "done", message: { content: callout, attachments: { gapsRaised: "nobody owns Research" } } });
+  expect(state).toContain("Gaps to raise now (not mentioned yet in this conversation; end your reply with one sentence about them, see Team gaps): nobody owns Research.");
+  expect(state).not.toContain("Gaps already raised");
+  const research = (await listLanes(ctx, brand.id))[1];
+  expect(events.at(-1)).toMatchObject({ type: "done", message: { content: callout, attachments: { gapsRaised: [`lane:${research.id}`] } } });
 
-  // Next turn, same gap: the server tells the agent it's already raised, whatever the model would do.
-  complete.mockResolvedValueOnce({ content: "Noted.", finishReason: "stop", toolCalls: [] });
-  await runChatTurn({ ctx, brandId: brand.id, conversationId: conversation.id, text: "Price is $42.", emit: () => {} });
-  const second = String(complete.mock.calls[1][0].messages.at(-1)?.content);
-  expect(second).toContain("Gaps: nobody owns Research. Already raised in this conversation");
+  // A long conversation: the flag is remembered past the 40 messages the model sees.
+  for (let i = 0; i < 45; i++) {
+    await appendMessage(conversation.id, { role: i % 2 ? "assistant" : "user", content: `Filler ${i}`, authorId: i % 2 ? undefined : founder.id });
+  }
+  const reply = (text: string) =>
+    complete.mockImplementationOnce(async (_input, onText) => {
+      onText(text);
+      return { content: text, finishReason: "stop", toolCalls: [] };
+    });
+  const turn = async (text: string) => {
+    await runChatTurn({ ctx, brandId: brand.id, conversationId: conversation.id, text, emit: () => {} });
+    return String(complete.mock.calls.at(-1)?.[0].messages.at(-1)?.content);
+  };
+  reply("Noted.");
+  const second = await turn("Price is $42.");
+  expect(second).toContain("1 other gap was already raised in this conversation: don't bring it up again unless someone asks who owns what.");
+  expect(second).toContain("- Research: unowned. Open tasks: none");
+  expect(second).not.toContain("nobody owns Research");
+  expect(second).not.toContain("Gaps to raise now");
 
-  // The gap list changes (Sourcing now has open work and no owner): it's flagged again.
+  // A new gap (Sourcing has open work and no owner) is raised on its own; Research stays raised.
   await addLaneTask(ctx, (await listLanes(ctx, brand.id))[3].id, "Get 3 bottle quotes");
-  complete.mockResolvedValueOnce({ content: "Noted.", finishReason: "stop", toolCalls: [] });
-  await runChatTurn({ ctx, brandId: brand.id, conversationId: conversation.id, text: "Anything else?", emit: () => {} });
-  const third = String(complete.mock.calls[2][0].messages.at(-1)?.content);
-  expect(third).toContain("Gaps: nobody owns Research, Sourcing. Not raised yet in this conversation");
+  reply("Noted, the price is set.");
+  const third = await turn("Anything else?");
+  expect(third).toContain("): nobody owns Sourcing.");
+  expect(third).toContain("1 other gap was already raised");
+  expect(third).not.toContain("nobody owns Research");
+
+  // That reply didn't mention Sourcing, so it isn't recorded as raised and is asked for again.
+  reply("Sourcing has no owner yet and it already has a quotes task. Priya, want to claim it?");
+  const fourth = await turn("Ok.");
+  expect(fourth).toContain("Gaps to raise now");
+  expect(fourth).toContain("): nobody owns Sourcing.");
+  const rows = await db.select().from(schema.messages).where(eq(schema.messages.conversationId, conversation.id));
+  expect(rows.flatMap((m) => m.attachments.gapsRaised ?? []).sort()).toEqual(
+    [`lane:${research.id}`, `lane:${(await listLanes(ctx, brand.id))[3].id}`].sort(),
+  );
+});
+
+it("counts a gap as raised only when a sentence actually flags it", () => {
+  expect(mentionsGap("Product lane still needs an owner. Priya could take it.", { lane: "Product" })).toBe(true);
+  expect(mentionsGap("Nobody has claimed product yet.", { lane: "Product" })).toBe(true);
+  expect(mentionsGap("Your product sounds great. Who owns the brief?", { lane: "Product" })).toBe(false);
+  expect(mentionsGap("Let's talk research next.", { lane: "Research" })).toBe(false);
+  expect(mentionsGap('"Get 3 bottle quotes" has been open a while.', { lane: "Sourcing", task: "Get 3 bottle quotes" })).toBe(true);
+  expect(mentionsGap("Sourcing has been stuck for over a week.", { lane: "Sourcing", task: "Call suppliers" })).toBe(true);
+  expect(mentionsGap("Sourcing comes later.", { lane: "Sourcing", task: "Call suppliers" })).toBe(false);
 });
 
 it("doesn't track gaps for a solo founder", async () => {

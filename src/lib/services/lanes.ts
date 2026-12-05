@@ -39,18 +39,19 @@ export const STALLED_DAYS = 7;
 
 /**
  * Mark the gaps on a brand's lanes: `needsOwner` on unowned lanes the stage needs (or that already have
- * open tasks), and `stalled` on open tasks in owned lanes older than STALLED_DAYS. Web chat and MCP both read these.
+ * open tasks), and `stalled` on open tasks in owned lanes older than STALLED_DAYS. Lanes split work between
+ * people, so a solo founder's brand (`shared: false`) has no gaps. Web chat, MCP and the CLI all read these flags.
  */
 export function withGaps<T extends Pick<Lane, "key" | "ownerId"> & { tasks: Pick<LaneTask, "done" | "createdAt">[] }>(
   stage: Stage,
   lanes: T[],
-  now = new Date(),
+  { shared, now = new Date() }: { shared: boolean; now?: Date },
 ): (Omit<T, "tasks"> & { needsOwner: boolean; tasks: (T["tasks"][number] & { stalled: boolean })[] })[] {
   const cutoff = now.getTime() - STALLED_DAYS * 86_400_000;
   return lanes.map((lane) => ({
     ...lane,
-    needsOwner: lane.ownerId === null && (STAGE_LANES[stage].includes(lane.key) || lane.tasks.some((t) => !t.done)),
-    tasks: lane.tasks.map((t) => ({ ...t, stalled: lane.ownerId !== null && !t.done && t.createdAt.getTime() < cutoff })),
+    needsOwner: shared && lane.ownerId === null && (STAGE_LANES[stage].includes(lane.key) || lane.tasks.some((t) => !t.done)),
+    tasks: lane.tasks.map((t) => ({ ...t, stalled: shared && lane.ownerId !== null && !t.done && t.createdAt.getTime() < cutoff })),
   }));
 }
 
@@ -61,10 +62,10 @@ export async function listLanes(ctx: Ctx, brandId: string) {
 
 /** Use only with a brand already authorized for the current caller. */
 export async function listLanesForBrand(brand: Brand) {
-  const lanes = await db.query.lanes.findMany({
-    where: eq(schema.lanes.brandId, brand.id),
-    orderBy: asc(schema.lanes.position),
-  });
+  const [lanes, members] = await Promise.all([
+    db.query.lanes.findMany({ where: eq(schema.lanes.brandId, brand.id), orderBy: asc(schema.lanes.position) }),
+    db.$count(schema.brandMembers, eq(schema.brandMembers.brandId, brand.id)),
+  ]);
   const tasks = lanes.length
     ? await db.query.laneTasks.findMany({
         where: inArray(
@@ -77,6 +78,7 @@ export async function listLanesForBrand(brand: Brand) {
   return withGaps(
     brand.stage,
     lanes.map((lane) => ({ ...lane, tasks: tasks.filter((t) => t.laneId === lane.id) })),
+    { shared: members > 1 },
   );
 }
 
