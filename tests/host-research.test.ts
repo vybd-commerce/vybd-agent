@@ -1,9 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db, schema, sql } from "@/db";
-import { DEMO_SNAPSHOT } from "@/lib/demo/script";
+import { DEMO_CUSTOMER_RESEARCH, DEMO_SNAPSHOT } from "@/lib/demo/script";
 import { createBrand } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
-import { approveJob, claimNextAgentJob, getJob, quoteJob } from "@/lib/services/jobs";
+import { latestConversation, listMessages } from "@/lib/services/conversations";
+import { createSharePage, submitFeedback } from "@/lib/services/feedback";
+import { applyProposedEdit, approveJob, claimNextAgentJob, getJob, quoteJob } from "@/lib/services/jobs";
+import { getBrandBrief } from "@/lib/services/brief";
 import { runTool } from "@/lib/tools";
 
 let ctx: Ctx;
@@ -65,5 +68,49 @@ describe("market snapshot on the founder's assistant", () => {
     } finally {
       delete process.env.ANTHROPIC_API_KEY;
     }
+  });
+});
+
+describe("customer research on the founder's assistant", () => {
+  it("passes share-page feedback into the research task and proposes brief edits for customer, problem and price", async () => {
+    const brand = await createBrand(ctx, { name: "Rootwell" });
+    await createSharePage(ctx, brand.id);
+    await submitFeedback(brand.slug, {
+      wouldBuy: "yes",
+      priceAnswer: "$40",
+      comment: "Finally something that does not look like a medical bottle",
+    });
+    // Team responses should be excluded from customer research evidence.
+    await submitFeedback(
+      brand.slug,
+      { wouldBuy: "yes", priceAnswer: "$99", comment: "Internal team test note" },
+      { userId: ctx.userId },
+    );
+
+    const quoted = await quoteJob(ctx, brand.id, "customer_research");
+    const approved = await runTool("approve_job", { jobId: quoted.id }, { ctx, surface: "mcp" });
+    expect(approved.ok).toBe(true);
+    const task = (approved as { result: { researchTask?: { brief: string; instructions: string } } }).result.researchTask;
+    expect(task?.instructions).toContain("submit_job_result");
+    expect(task?.brief).toContain("Finally something that does not look like a medical bottle");
+    expect(task?.brief).toContain("$40");
+    expect(task?.brief).not.toContain("Internal team test note");
+
+    const delivered = await runTool("submit_job_result", { jobId: quoted.id, result: DEMO_CUSTOMER_RESEARCH }, { ctx, surface: "mcp" });
+    expect(delivered.ok).toBe(true);
+    expect((await getJob(ctx, quoted.id)).status).toBe("delivered");
+
+    const conv = await latestConversation(brand.id, "web");
+    const msgs = await listMessages(ctx, conv!.id);
+    const summaryMsg = msgs.find((m) => m.attachments.jobRefs?.includes(quoted.id));
+    expect(summaryMsg?.attachments.proposedEdits).toHaveLength(3);
+
+    for (let i = 0; i < 3; i++) {
+      await applyProposedEdit(ctx, summaryMsg!.id, i);
+    }
+    const brief = await getBrandBrief(ctx, brand.id);
+    expect(brief.fields.customer).toBeTruthy();
+    expect(brief.fields.problem).toBeTruthy();
+    expect(brief.fields.price).toBeTruthy();
   });
 });

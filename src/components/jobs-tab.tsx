@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { acceptJobAction, postJobMessageAction, updateJobSpecAction } from "@/app/actions";
+import type { CustomerResearchResult } from "@/lib/jobs/customer-research";
 import type { SuppliersResult } from "@/lib/jobs/find-suppliers";
 import type { JobView } from "@/lib/services/jobs";
 import { formatEta, formatPrice, jobStatusLine } from "./format";
@@ -72,6 +73,70 @@ function SpecEditor({ job, onDone }: { job: JobView; onDone: () => void }) {
         <button onClick={onDone} className="h-8 rounded-lg px-3 text-[13px] text-ink-2 hover:bg-subtle">
           Cancel
         </button>
+      </div>
+    </div>
+  );
+}
+
+function CustomerResearchResultView({ result }: { result: CustomerResearchResult }) {
+  const { low, high, sweetSpot, rationale } = result.willingnessToPay;
+  return (
+    <div className="space-y-4">
+      <div className="rounded-xl border border-line p-3">
+        <p className="text-[12px] text-ink-3">Willingness to pay</p>
+        <p className="mt-0.5 font-mono text-[14px] font-medium">
+          ${low}–${high}
+          {sweetSpot != null ? ` · sweet spot $${sweetSpot}` : ""}
+        </p>
+        {rationale && <p className="mt-1 text-[13px] text-ink-2">{rationale}</p>}
+      </div>
+      <div>
+        <p className="mb-2 text-[12px] text-ink-3">Segments ({result.segments.length})</p>
+        <ul className="space-y-2">
+          {result.segments.map((s, i) => (
+            <li key={i} className="rounded-xl border border-line p-3">
+              <div className="flex items-baseline justify-between gap-2">
+                <p className="font-medium">{s.name}</p>
+                {s.willingnessToPay && <span className="shrink-0 font-mono text-[12px] text-ink-2">{s.willingnessToPay}</span>}
+              </div>
+              <p className="mt-1 text-[13px] text-ink-2">{s.who}</p>
+              <p className="mt-1 text-[13px]"><span className="text-ink-3">Why they buy:</span> {s.whyTheyBuy}</p>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <div>
+        <p className="mb-2 text-[12px] text-ink-3">Pains in customers’ words ({result.pains.length})</p>
+        <ul className="space-y-2">
+          {result.pains.map((p, i) => (
+            <li key={i} className="rounded-xl border border-line p-3">
+              <p className="text-[13px]">“{p.quote}”</p>
+              <p className="mt-1 text-[12px] text-ink-3">
+                {/^https?:\/\//i.test(p.sourceUrl) ? (
+                  <a href={p.sourceUrl} target="_blank" rel="noreferrer" className="hover:text-accent-text hover:underline">
+                    {p.source}
+                  </a>
+                ) : (
+                  p.source
+                )}
+              </p>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <div>
+        <p className="mb-2 text-[12px] text-ink-3">Alternatives used today ({result.alternatives.length})</p>
+        <ul className="space-y-2">
+          {result.alternatives.map((a, i) => (
+            <li key={i} className="rounded-xl border border-line p-3">
+              <div className="flex items-baseline justify-between gap-2">
+                <p className="font-medium">{a.name}</p>
+                {a.typicalPrice && <span className="shrink-0 font-mono text-[12px] text-ink-2">{a.typicalPrice}</span>}
+              </div>
+              <p className="mt-1 text-[13px] text-ink-2">{a.shortcoming}</p>
+            </li>
+          ))}
+        </ul>
       </div>
     </div>
   );
@@ -244,6 +309,8 @@ function JobDetail({
           <p className="mb-2 text-[12px] text-ink-3">Result</p>
           {job.type === "find_suppliers" ? (
             <SuppliersResultView result={job.result as unknown as SuppliersResult} />
+          ) : job.type === "customer_research" ? (
+            <CustomerResearchResultView result={job.result as unknown as CustomerResearchResult} />
           ) : job.type === "market_snapshot" ? (
             <button onClick={onOpenSnapshot} className="text-accent-text hover:underline">
               Open the snapshot

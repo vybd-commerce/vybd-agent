@@ -23,6 +23,7 @@ export async function runDemoTurn(opts: {
     await call("quote_job", { type });
   };
   if (/snapshot/.test(lower)) return quote("market_snapshot", "On it. Here's the quote: it's free and usually done in a minute.");
+  if (/customer research/.test(lower)) return quote("customer_research", "On it. I'll research who buys, their pains in their words, and willingness to pay. Here's the quote.");
   if (/research/.test(lower)) return quote("brand_research", "Good call. Our research agents will work through the whole brief. Here's the quote.");
   if (/supplier/.test(lower)) return quote("find_suppliers", "A Vybd sourcing operator will vet 3 to 5 private-label suppliers. Here's the quote.");
   if (/share page|feedback/.test(lower)) {

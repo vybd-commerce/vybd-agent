@@ -31,6 +31,7 @@ export const JOBS_GUIDE = `## Paid work (jobs)
 
 Jobs are units of work done by Vybd agents and human operators. Nothing costs anything until the founder approves a quote.
 - market_snapshot (${price(PRICES.market_snapshot.priceCents)}, about ${PRICES.market_snapshot.etaDays} day, often minutes): 5–10 competitors with prices and sources, a price band with the founder's price marked, and the open lane.
+- customer_research (${price(PRICES.customer_research.priceCents)}, about ${PRICES.customer_research.etaDays} day, often minutes): 2–4 customer segments, pains in customers' words with source links, alternatives used today, willingness-to-pay range (using share-page feedback when present), and proposed brief edits for customer, problem and price.
 - find_suppliers (${price(PRICES.find_suppliers.priceCents)}, about ${PRICES.find_suppliers.etaDays} days): a Vybd operator vets 3–5 suppliers (contact, MOQ, unit price, lead time, sample cost, notes).
 - brand_research (${price(PRICES.brand_research.priceCents)}, about ${PRICES.brand_research.etaDays} day): Vybd research agents work through the whole brief (market, customer, opportunities, focus plan) and return a report with suggested brief changes. Needs a full brief: one-liner, customer, problem, what they use today, positioning, price, channels and goals.
 
