@@ -26,6 +26,8 @@ export type MessageAttachments = {
   autopilotSummary?: { items: { label: string; count: number }[] };
   /** A state-changing call from someone's own agent over MCP. Content holds the one-line summary. */
   mcpActivity?: { tool: string; client: string };
+  /** Ids of the team gaps this reply flagged (`lane:<id>`, `task:<id>`). Later turns in the conversation don't flag them again (C4). */
+  gapsRaised?: string[];
   error?: string;
 };
 

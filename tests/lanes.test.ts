@@ -5,7 +5,7 @@ import { createBrand } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
 import { brandChannel } from "@/lib/services/events";
 import { acceptInvite, getOrCreateInvite } from "@/lib/services/invites";
-import { addLaneTask, claimLane, DEFAULT_LANES, listLanes, releaseLane, setLaneTaskDone } from "@/lib/services/lanes";
+import { addLaneTask, claimLane, DEFAULT_LANES, listLanes, releaseLane, setLaneTaskDone, STALLED_DAYS, withGaps } from "@/lib/services/lanes";
 
 let owner: Ctx;
 let priya: Ctx;
@@ -125,5 +125,71 @@ describe("lanes", () => {
     await expect(listLanes(stranger, brand.id)).rejects.toThrow();
     await expect(claimLane(stranger, lanes[0].id)).rejects.toThrow();
     await expect(addLaneTask(stranger, lanes[0].id, "Sneak in")).rejects.toThrow();
+  });
+});
+
+describe("withGaps", () => {
+  const now = new Date("2026-12-01T00:00:00Z");
+  const old = new Date("2026-11-20T00:00:00Z");
+  const fresh = new Date("2026-11-29T00:00:00Z");
+  const lane = (key: string, ownerId: string | null, tasks: { done: boolean; createdAt: Date }[] = []) => ({ key, ownerId, tasks });
+
+  it("flags unowned lanes the stage needs, and unowned lanes that already have open work", () => {
+    const lanes = withGaps(
+      "validate",
+      [
+        lane("positioning", "u1"),
+        lane("research", null),
+        lane("product", null, [{ done: true, createdAt: old }]),
+        lane("sourcing", null, [{ done: false, createdAt: fresh }]),
+      ],
+      { shared: true, now },
+    );
+    expect(lanes.map((l) => [l.key, l.needsOwner])).toEqual([
+      ["positioning", false],
+      ["research", true],
+      ["product", true],
+      ["sourcing", true],
+    ]);
+    expect(withGaps("source", [lane("research", null), lane("sourcing", null)], { shared: true, now }).map((l) => l.needsOwner)).toEqual([false, true]);
+  });
+
+  it("marks open tasks in owned lanes stalled after STALLED_DAYS", () => {
+    const [owned, unowned] = withGaps(
+      "brief",
+      [
+        lane("product", "u1", [
+          { done: false, createdAt: old },
+          { done: false, createdAt: fresh },
+          { done: true, createdAt: old },
+        ]),
+        lane("sourcing", null, [{ done: false, createdAt: old }]),
+      ],
+      { shared: true, now },
+    );
+    expect(owned.tasks.map((t) => t.stalled)).toEqual([true, false, false]);
+    expect(unowned.tasks[0].stalled).toBe(false);
+    expect(STALLED_DAYS).toBe(7);
+  });
+
+  it("finds no gaps on a solo founder's brand", () => {
+    const [unowned, owned] = withGaps(
+      "brief",
+      [lane("positioning", null), lane("product", "u1", [{ done: false, createdAt: old }])],
+      { shared: false, now },
+    );
+    expect(unowned.needsOwner).toBe(false);
+    expect(owned.tasks[0].stalled).toBe(false);
+  });
+
+  it("listLanes reads the brand's stage and team size", async () => {
+    const solo = await createBrand(owner, { name: "Solo lanes" });
+    expect((await listLanes(owner, solo.id)).some((l) => l.needsOwner)).toBe(false);
+
+    const { brand, lanes } = await teamBrand();
+    expect(lanes.filter((l) => l.needsOwner).map((l) => l.key)).toEqual(["positioning", "product"]);
+    await db.update(schema.brands).set({ stage: "source" }).where(eq(schema.brands.id, brand.id));
+    await claimLane(priya, lanes[2].id);
+    expect((await listLanes(owner, brand.id)).filter((l) => l.needsOwner).map((l) => l.key)).toEqual(["sourcing"]);
   });
 });
