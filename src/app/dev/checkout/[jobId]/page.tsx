@@ -17,9 +17,7 @@ export default async function DevCheckout({ params }: PageProps<"/dev/checkout/[
   async function pay() {
     "use server";
     const c = await requireCtx();
-    const j = await getJob(c, jobId);
-    await getOwnedBrand(c, j.brandId);
-    await markJobPaid(jobId, `dev_pi_${jobId}`);
+    const j = await markJobPaid(jobId, `dev_pi_${jobId}`, c);
     redirect(`/brands/${j.brandId}?job=${jobId}&paid=1`);
   }
 

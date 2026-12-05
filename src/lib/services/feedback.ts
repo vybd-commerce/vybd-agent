@@ -7,7 +7,7 @@ import { rateLimit } from "@/lib/rate-limit";
 import { appUrl } from "@/lib/stripe";
 import type { Ctx } from "./context";
 import { NotFoundError, RateLimitError } from "./context";
-import { advanceStage, getBrand, getBrandBySlug, getMemberBrand, isMember } from "./brands";
+import { advanceStage, getBrand, getBrandBySlug, isMember, withMemberBrandLock } from "./brands";
 import { latestBrief } from "./brief";
 import { emitBrandEvent } from "./events";
 
@@ -21,15 +21,15 @@ export function shareUrl(slug: string) {
 
 /** Publish the brief as a public feedback page. */
 export async function createSharePage(ctx: Ctx, brandId: string, opts: { hiddenFields?: string[] } = {}) {
-  const brand = await getMemberBrand(ctx, brandId);
-  const hidden = opts.hiddenFields ?? brand.shareHiddenFields;
-  await db
-    .update(schema.brands)
-    .set({ sharePublished: true, shareHiddenFields: hidden })
-    .where(eq(schema.brands.id, brandId));
-  await advanceStage(brandId, "validate");
-  await emitBrandEvent(brandId, { type: "brand" });
-  return { url: shareUrl(brand.slug), slug: brand.slug, hiddenFields: hidden };
+  return withMemberBrandLock(ctx, brandId, async (tx, brand) => {
+    const hidden = opts.hiddenFields ?? brand.shareHiddenFields;
+    await tx.update(schema.brands)
+      .set({ sharePublished: true, shareHiddenFields: hidden })
+      .where(eq(schema.brands.id, brand.id));
+    await advanceStage(brand.id, "validate", tx);
+    await emitBrandEvent(brand.id, { type: "brand" }, tx);
+    return { url: shareUrl(brand.slug), slug: brand.slug, hiddenFields: hidden };
+  });
 }
 
 export function publicFields(fields: BriefFields, hidden: string[]): Partial<BriefFields> {
@@ -101,7 +101,7 @@ export async function submitFeedback(
 
 /** Aggregated responses: counts by answer, plus recent comments and price answers. */
 export async function getFeedback(ctx: Ctx, brandId: string) {
-  const brand = await getBrand(ctx, brandId);
+  await getBrand(ctx, brandId);
   const rows = await db
     .select()
     .from(schema.feedback)
@@ -121,6 +121,7 @@ export async function getFeedback(ctx: Ctx, brandId: string) {
     counted.total++;
     if (r.wouldBuy === "yes") counted.yes++;
   }
+  const brand = await getBrand(ctx, brandId);
   return {
     published: brand.sharePublished,
     url: brand.sharePublished ? shareUrl(brand.slug) : null,

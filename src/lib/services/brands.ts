@@ -1,9 +1,9 @@
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, isNull } from "drizzle-orm";
 import { customAlphabet } from "nanoid";
-import { db, schema } from "@/db";
+import { db, schema, type DB, type Transaction } from "@/db";
 import type { Stage } from "@/lib/types";
 import { STAGES } from "@/lib/types";
-import { type Ctx, ForbiddenError, NotFoundError } from "./context";
+import { type Ctx, ForbiddenError, InvalidStateError, NotFoundError } from "./context";
 import { builderEnabled } from "@/lib/builder/client";
 import { ensureBuilderBrand } from "./builder-sync";
 import { emitBrandEvent } from "./events";
@@ -49,28 +49,118 @@ export async function createBrand(ctx: Ctx, input: { name?: string }) {
   return brand;
 }
 
-export async function isMember(brandId: string, userId: string) {
-  const row = await db.query.brandMembers.findFirst({
+async function findMembership(brandId: string, userId: string, connection: DB | Transaction = db) {
+  return connection.query.brandMembers.findFirst({
     where: and(eq(schema.brandMembers.brandId, brandId), eq(schema.brandMembers.userId, userId)),
   });
-  return Boolean(row);
+}
+
+export async function isMember(brandId: string, userId: string) {
+  return Boolean(await findMembership(brandId, userId));
+}
+
+/** Lock the brand before checking roles or changing membership-dependent rows. */
+export function withBrandLock<T>(brandId: string, work: (tx: Transaction, brand: Brand) => Promise<T>) {
+  return db.transaction(async (tx) => {
+    const [brand] = await tx.select().from(schema.brands).where(eq(schema.brands.id, brandId)).for("update");
+    if (!brand) throw new NotFoundError("Brand not found");
+    return work(tx, brand);
+  });
+}
+
+export async function requireBrandMembership(ctx: Ctx, brand: Brand, tx?: Transaction) {
+  if (brand.ownerId !== ctx.userId && !(await findMembership(brand.id, ctx.userId, tx))) {
+    throw new ForbiddenError("Not your brand");
+  }
+}
+
+export function withMemberBrandLock<T>(ctx: Ctx, brandId: string, work: (tx: Transaction, brand: Brand) => Promise<T>) {
+  return withBrandLock(brandId, async (tx, brand) => {
+    await requireBrandMembership(ctx, brand, tx);
+    return work(tx, brand);
+  });
+}
+
+function requireBrandOwner(ctx: Ctx, brand: Brand) {
+  if (brand.ownerId !== ctx.userId) throw new ForbiddenError("Only the brand owner can do this");
+}
+
+export function withOwnedBrandLock<T>(ctx: Ctx, brandId: string, work: (tx: Transaction, brand: Brand) => Promise<T>) {
+  return withBrandLock(brandId, (tx, brand) => {
+    requireBrandOwner(ctx, brand);
+    return work(tx, brand);
+  });
+}
+
+async function requireRegularMember(brand: Brand, userId: string, tx: Transaction) {
+  const target = await findMembership(brand.id, userId, tx);
+  if (target?.role !== "member") throw new InvalidStateError("That person is no longer a member. Refresh the team and try again.");
+}
+
+async function depart(brandId: string, userId: string, tx: Transaction) {
+  await tx.update(schema.lanes).set({ ownerId: null })
+    .where(and(eq(schema.lanes.brandId, brandId), eq(schema.lanes.ownerId, userId)));
+  await tx.delete(schema.brandMembers)
+    .where(and(eq(schema.brandMembers.brandId, brandId), eq(schema.brandMembers.userId, userId)));
+}
+
+export function removeBrandMember(ctx: Ctx, brandId: string, userId: string) {
+  return withOwnedBrandLock(ctx, brandId, async (tx, brand) => {
+    if (userId === ctx.userId) throw new InvalidStateError("Transfer ownership before leaving the brand.");
+    await requireRegularMember(brand, userId, tx);
+    await depart(brand.id, userId, tx);
+    await tx.update(schema.invites).set({ revokedAt: new Date() })
+      .where(and(eq(schema.invites.brandId, brand.id), isNull(schema.invites.revokedAt)));
+    await emitBrandEvent(brand.id, { type: "membership" }, tx);
+  });
+}
+
+export function leaveBrand(ctx: Ctx, brandId: string) {
+  return withBrandLock(brandId, async (tx, brand) => {
+    await requireBrandMembership(ctx, brand, tx);
+    if (brand.ownerId === ctx.userId) throw new InvalidStateError("Transfer ownership before leaving the brand.");
+    await depart(brand.id, ctx.userId, tx);
+    await emitBrandEvent(brand.id, { type: "membership" }, tx);
+  });
+}
+
+export function transferBrandOwnership(ctx: Ctx, brandId: string, userId: string) {
+  return withOwnedBrandLock(ctx, brandId, async (tx, brand) => {
+    if (userId === ctx.userId) throw new InvalidStateError("Choose another member to become the owner.");
+    await requireRegularMember(brand, userId, tx);
+    if (brand.builderBrandId) {
+      throw new InvalidStateError("Ownership transfer is unavailable for brands linked to Brand Builder.");
+    }
+    // Backfill the prior owner's role if a legacy brand is missing its owner membership row.
+    await tx.insert(schema.brandMembers).values({ brandId: brand.id, userId: ctx.userId, role: "member" })
+      .onConflictDoUpdate({
+        target: [schema.brandMembers.brandId, schema.brandMembers.userId],
+        set: { role: "member" },
+      });
+    await tx.update(schema.brandMembers).set({ role: "owner" })
+      .where(and(eq(schema.brandMembers.brandId, brand.id), eq(schema.brandMembers.userId, userId)));
+    await tx.update(schema.brands).set({ ownerId: userId }).where(eq(schema.brands.id, brand.id));
+    await emitBrandEvent(brand.id, { type: "membership" }, tx);
+  });
 }
 
 /** Load a brand the caller may read: owner, member, or operator (they fulfil its jobs). */
 export async function getBrand(ctx: Ctx, brandId: string): Promise<Brand> {
+  if (ctx.role !== "operator") return getMemberBrand(ctx, brandId);
   const brand = await db.query.brands.findFirst({ where: eq(schema.brands.id, brandId) });
   if (!brand) throw new NotFoundError("Brand not found");
-  if (brand.ownerId === ctx.userId || ctx.role === "operator") return brand;
-  if (!(await isMember(brandId, ctx.userId))) throw new ForbiddenError("Not your brand");
   return brand;
 }
 
 /** Load a brand the caller works on as part of the team: owner or member. Chat, brief edits, quotes. */
 export async function getMemberBrand(ctx: Ctx, brandId: string): Promise<Brand> {
-  const brand = await db.query.brands.findFirst({ where: eq(schema.brands.id, brandId) });
-  if (!brand) throw new NotFoundError("Brand not found");
-  if (brand.ownerId !== ctx.userId && !(await isMember(brandId, ctx.userId))) throw new ForbiddenError("Not your brand");
-  return brand;
+  const [row] = await db.select({ brand: schema.brands, memberId: schema.brandMembers.userId })
+    .from(schema.brands)
+    .leftJoin(schema.brandMembers, and(eq(schema.brandMembers.brandId, schema.brands.id), eq(schema.brandMembers.userId, ctx.userId)))
+    .where(eq(schema.brands.id, brandId));
+  if (!row) throw new NotFoundError("Brand not found");
+  if (!row.memberId && row.brand.ownerId !== ctx.userId) throw new ForbiddenError("Not your brand");
+  return row.brand;
 }
 
 export async function getOwnedBrand(ctx: Ctx, brandId: string): Promise<Brand> {
@@ -110,27 +200,28 @@ export async function getBrandBySlug(slug: string) {
 }
 
 export async function renameBrand(ctx: Ctx, brandId: string, name: string) {
-  await getOwnedBrand(ctx, brandId);
-  const [brand] = await db
-    .update(schema.brands)
-    .set({ name: name.trim().slice(0, 80) || "Untitled brand" })
-    .where(eq(schema.brands.id, brandId))
-    .returning();
-  await emitBrandEvent(brandId, { type: "brand" });
-  return brand;
+  return withOwnedBrandLock(ctx, brandId, async (tx, brand) => {
+    const [updated] = await tx.update(schema.brands)
+      .set({ name: name.trim().slice(0, 80) || "Untitled brand" })
+      .where(eq(schema.brands.id, brand.id))
+      .returning();
+    await emitBrandEvent(brand.id, { type: "brand" }, tx);
+    return updated;
+  });
 }
 
 const stageIndex = (s: Stage) => STAGES.findIndex((x) => x.key === s);
 
 /** Move the brand forward to `stage`. Never moves backwards. */
-export async function advanceStage(brandId: string, stage: Stage) {
-  const brand = await db.query.brands.findFirst({ where: eq(schema.brands.id, brandId) });
+export async function advanceStage(brandId: string, stage: Stage, tx?: Transaction) {
+  const connection = tx ?? db;
+  const brand = await connection.query.brands.findFirst({ where: eq(schema.brands.id, brandId) });
   if (!brand || stageIndex(brand.stage) >= stageIndex(stage)) return;
-  await db
+  await connection
     .update(schema.brands)
     .set({ stage })
     .where(and(eq(schema.brands.id, brandId), eq(schema.brands.stage, brand.stage)));
-  await emitBrandEvent(brandId, { type: "brand" });
+  await emitBrandEvent(brandId, { type: "brand" }, tx);
 }
 
 export async function setShareSettings(
@@ -138,15 +229,15 @@ export async function setShareSettings(
   brandId: string,
   input: { published?: boolean; hiddenFields?: string[] },
 ) {
-  await getOwnedBrand(ctx, brandId);
-  const [brand] = await db
-    .update(schema.brands)
-    .set({
-      ...(input.published !== undefined && { sharePublished: input.published }),
-      ...(input.hiddenFields && { shareHiddenFields: input.hiddenFields }),
-    })
-    .where(eq(schema.brands.id, brandId))
-    .returning();
-  await emitBrandEvent(brandId, { type: "brand" });
-  return brand;
+  return withOwnedBrandLock(ctx, brandId, async (tx, brand) => {
+    const [updated] = await tx.update(schema.brands)
+      .set({
+        ...(input.published !== undefined && { sharePublished: input.published }),
+        ...(input.hiddenFields && { shareHiddenFields: input.hiddenFields }),
+      })
+      .where(eq(schema.brands.id, brand.id))
+      .returning();
+    await emitBrandEvent(brand.id, { type: "brand" }, tx);
+    return updated;
+  });
 }

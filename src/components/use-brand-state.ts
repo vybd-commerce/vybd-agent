@@ -17,6 +17,7 @@ export function createBrandStateRefresher(
   brandId: string,
   onState: (state: BrandState) => void,
   onFailure: (failed: boolean) => void,
+  onAccessLost: () => void,
 ) {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout>;
@@ -37,6 +38,11 @@ export function createBrandStateRefresher(
     let retryable = false;
     try {
       const response = await fetch(`/api/brands/${brandId}/state`, { cache: "no-store", signal: controller.signal });
+      if (!controller.signal.aborted && [401, 403, 404].includes(response.status)) {
+        dispose();
+        onAccessLost();
+        return;
+      }
       if (response.ok) nextState = await response.json();
       else retryable = response.status === 408 || response.status === 429 || response.status >= 500;
     } catch {
@@ -98,6 +104,7 @@ export function useBrandState(initial: BrandState) {
   const [{ state, pendingChatMessages }, setView] = useState(() => reconcileChatMessages(initial, []));
   const [flash, setFlash] = useState<{ keys: string[]; at: number }>({ keys: [], at: 0 });
   const [refreshFailed, setRefreshFailed] = useState(false);
+  const [accessLost, setAccessLost] = useState(false);
   const brandId = initial.brand.id;
   const refresher = useRef<{ brandId: string; refresh: () => Promise<void> } | null>(null);
 
@@ -115,19 +122,34 @@ export function useBrandState(initial: BrandState) {
   }, [brandId]);
 
   useEffect(() => {
-    const { refresh, dispose } = createBrandStateRefresher(brandId, (snapshot) => {
-      setView((current) => reconcileChatMessages(snapshot, current.pendingChatMessages));
-    }, setRefreshFailed);
-    refresher.current = { brandId, refresh };
     let es: EventSource | null = null;
     let retry: ReturnType<typeof setTimeout>;
+    let stopped = false;
+    const stop = () => {
+      stopped = true;
+      es?.close();
+      es = null;
+      clearTimeout(retry);
+      refresher.current = null;
+      dispose();
+    };
+    const loseAccess = () => {
+      stop();
+      setAccessLost(true);
+    };
+    const { refresh, dispose } = createBrandStateRefresher(brandId, (snapshot) => {
+      setView((current) => reconcileChatMessages(snapshot, current.pendingChatMessages));
+    }, setRefreshFailed, loseAccess);
+    refresher.current = { brandId, refresh };
     const connect = () => {
+      if (stopped) return;
       const source = new EventSource(`/api/brands/${brandId}/events`);
       es = source;
       source.onmessage = (e) => {
         if (es !== source) return;
         const event = JSON.parse(e.data) as { type: string; changed?: string[] };
         if (event.type === "ping") return;
+        if (event.type === "access_lost") return loseAccess();
         if (event.type === "brief" && event.changed?.length) setFlash({ keys: event.changed, at: Date.now() });
         void refresh(); // Includes ready, to catch up after (re)connect.
       };
@@ -135,19 +157,15 @@ export function useBrandState(initial: BrandState) {
         if (es !== source) return;
         source.close();
         es = null;
+        // EventSource doesn't expose the HTTP status if a reconnect is denied.
+        void refresh();
         retry = setTimeout(connect, 2000);
       };
     };
     connect();
-    return () => {
-      es?.close();
-      es = null;
-      clearTimeout(retry);
-      refresher.current = null;
-      dispose();
-    };
+    return stop;
   }, [brandId]);
 
   const hasPendingChatReply = pendingChatMessages.some((message) => message.role === "assistant");
-  return { state, refresh, refreshFailed, flash, rememberChatMessage, hasPendingChatReply };
+  return { state, refresh, refreshFailed, flash, rememberChatMessage, hasPendingChatReply, accessLost };
 }
