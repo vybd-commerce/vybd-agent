@@ -2,10 +2,11 @@ import { redirect } from "next/navigation";
 import { auth, emailEnabled, emailIsConsole, githubEnabled, googleEnabled } from "@/auth";
 import { signInWithEmail, signInWithGitHub, signInWithGoogle } from "@/app/actions";
 import { Wordmark } from "@/components/wordmark";
+import { sanitizeNext } from "./safe-next";
 
 export default async function LoginPage({ searchParams }: PageProps<"/login">) {
   const params = await searchParams;
-  const next = typeof params.next === "string" && params.next.startsWith("/") ? params.next : "/";
+  const next = sanitizeNext(params.next);
   const session = await auth();
   if (session?.user) redirect(next);
   const sent = params.sent === "1";

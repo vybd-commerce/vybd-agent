@@ -4,9 +4,10 @@ import { z } from "zod";
 import { db, schema } from "@/db";
 import { BRIEF_FIELDS, type BriefFieldKey, type BriefFields } from "@/lib/brief";
 import type { SharePageFeedback } from "@/lib/jobs/types";
+import { rateLimit } from "@/lib/rate-limit";
 import { appUrl } from "@/lib/stripe";
 import type { Ctx } from "./context";
-import { NotFoundError } from "./context";
+import { NotFoundError, RateLimitError } from "./context";
 import { advanceStage, getBrand, getBrandBySlug, getMemberBrand, isMember } from "./brands";
 import { latestBrief } from "./brief";
 import { emitBrandEvent } from "./events";
@@ -57,6 +58,9 @@ export function hashIp(ip: string, brandId: string) {
   return createHash("sha256").update(`${process.env.AUTH_SECRET ?? "vybd"}:${brandId}:${ip}`).digest("hex").slice(0, 32);
 }
 
+export const FEEDBACK_RATE_LIMIT = 10;
+export const FEEDBACK_WINDOW_SEC = 3600;
+
 export async function submitFeedback(
   slug: string,
   input: z.infer<typeof feedbackInputSchema>,
@@ -64,15 +68,33 @@ export async function submitFeedback(
 ) {
   const brand = await getBrandBySlug(slug);
   if (!brand || !brand.sharePublished) throw new NotFoundError("Page not found");
+
   const data = feedbackInputSchema.parse(input);
   const fromTeam = Boolean(who.userId && (brand.ownerId === who.userId || (await isMember(brand.id, who.userId))));
+  const ip = who.ip?.trim() || null;
+  const ipHash = ip ? hashIp(ip, brand.id) : null;
+
+  if (!fromTeam) {
+    const rateKey = ipHash
+      ? `feedback:${brand.id}:${ipHash}`
+      : who.userId
+        ? `feedback:${brand.id}:user:${who.userId}`
+        : null;
+    if (rateKey) {
+      const limit = await rateLimit(rateKey, FEEDBACK_RATE_LIMIT, FEEDBACK_WINDOW_SEC);
+      if (!limit.ok) {
+        throw new RateLimitError(limit.retryAfter);
+      }
+    }
+  }
+
   await db.insert(schema.feedback).values({
     brandId: brand.id,
     wouldBuy: data.wouldBuy,
     priceAnswer: data.priceAnswer || null,
     comment: data.comment || null,
     email: data.email || null,
-    ipHash: who.ip ? hashIp(who.ip, brand.id) : null,
+    ipHash,
     fromTeam,
   });
   await emitBrandEvent(brand.id, { type: "feedback" });
