@@ -11,6 +11,8 @@ import { createBrand, renameBrand, setShareSettings } from "@/lib/services/brand
 import { updateBrandBrief } from "@/lib/services/brief";
 import { createSharePage, feedbackInputSchema, submitFeedback } from "@/lib/services/feedback";
 import { acceptInvite, getOrCreateInvite, resetInvite } from "@/lib/services/invites";
+import { trustedClientIp } from "@/lib/rate-limit";
+import { sanitizeNext } from "@/app/login/safe-next";
 import {
   acceptJob,
   applyProposedEdit,
@@ -24,6 +26,7 @@ import {
   quoteJob,
   updateJobSpec,
 } from "@/lib/services/jobs";
+import { addLaneTask, claimLane, releaseLane, setLaneTaskDone } from "@/lib/services/lanes";
 import { getCtx, requireCtx } from "@/lib/session";
 
 export type ActionResult<T = unknown> = { ok: true; data: T } | { ok: false; error: string };
@@ -56,7 +59,7 @@ async function rememberInvite(formData: FormData) {
 
 export async function signInWithEmail(formData: FormData) {
   const email = String(formData.get("email") ?? "").trim();
-  const next = String(formData.get("next") ?? "/");
+  const next = sanitizeNext(formData.get("next"));
   await rememberReferral(formData);
   await rememberInvite(formData);
   await signIn("email", { email, redirectTo: next });
@@ -65,13 +68,13 @@ export async function signInWithEmail(formData: FormData) {
 export async function signInWithGoogle(formData: FormData) {
   await rememberReferral(formData);
   await rememberInvite(formData);
-  await signIn("google", { redirectTo: String(formData.get("next") ?? "/") });
+  await signIn("google", { redirectTo: sanitizeNext(formData.get("next")) });
 }
 
 export async function signInWithGitHub(formData: FormData) {
   await rememberReferral(formData);
   await rememberInvite(formData);
-  await signIn("github", { redirectTo: String(formData.get("next") ?? "/") });
+  await signIn("github", { redirectTo: sanitizeNext(formData.get("next")) });
 }
 
 export async function signOutAction() {
@@ -119,6 +122,44 @@ export async function acceptInviteAction(token: string) {
   const ctx = await requireCtx(`/join/${token}`);
   const { brandId } = await acceptInvite(ctx, token);
   redirect(`/brands/${brandId}`);
+}
+
+// ---------- Lanes ----------
+
+const laneTarget = z.object({ brandId: z.uuid(), laneId: z.uuid() });
+const newLaneTask = laneTarget.extend({ title: z.string().trim().min(1).max(200) });
+const taskCompletion = z.object({ brandId: z.uuid(), taskId: z.uuid(), done: z.boolean() });
+
+export async function claimLaneAction(input: z.input<typeof laneTarget>) {
+  return wrap(async () => {
+    const ctx = await requireCtx();
+    const { brandId, laneId } = laneTarget.parse(input);
+    return (await claimLane(ctx, laneId, brandId)).id;
+  });
+}
+
+export async function releaseLaneAction(input: z.input<typeof laneTarget>) {
+  return wrap(async () => {
+    const ctx = await requireCtx();
+    const { brandId, laneId } = laneTarget.parse(input);
+    return (await releaseLane(ctx, laneId, brandId)).id;
+  });
+}
+
+export async function addLaneTaskAction(input: z.input<typeof newLaneTask>) {
+  return wrap(async () => {
+    const ctx = await requireCtx();
+    const { brandId, laneId, title } = newLaneTask.parse(input);
+    return (await addLaneTask(ctx, laneId, title, brandId)).id;
+  });
+}
+
+export async function setLaneTaskDoneAction(input: z.input<typeof taskCompletion>) {
+  return wrap(async () => {
+    const ctx = await requireCtx();
+    const { brandId, taskId, done } = taskCompletion.parse(input);
+    return (await setLaneTaskDone(ctx, taskId, done, brandId)).id;
+  });
 }
 
 // ---------- Jobs (founder) ----------
@@ -185,7 +226,7 @@ export async function failJobAction(jobId: string, reason: string) {
 export async function submitFeedbackAction(slug: string, input: z.infer<typeof feedbackInputSchema>) {
   return wrap(async () => {
     const h = await headers();
-    const ip = h.get("x-forwarded-for")?.split(",")[0]?.trim() || h.get("x-real-ip");
+    const ip = trustedClientIp(h);
     const ctx = await getCtx();
     return submitFeedback(slug, input, { ip, userId: ctx?.userId });
   });

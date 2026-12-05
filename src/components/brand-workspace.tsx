@@ -1,10 +1,11 @@
 "use client";
 
 import { useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useRef, useState, useTransition } from "react";
+import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 import { renameBrandAction } from "@/app/actions";
 import type { ChatEvent } from "@/lib/agent/orchestrator";
 import type { BrandState } from "@/lib/services/brand-state";
+import type { Message } from "@/lib/services/conversations";
 import { AUTOPILOT_HOURS, type AutopilotView } from "@/lib/autopilot";
 import type { NextStep } from "@/lib/types";
 import { BriefTab } from "./brief-tab";
@@ -16,10 +17,11 @@ import { ScoreCard } from "./score-card";
 import { ShareSheet, type ShareMode } from "./share-sheet";
 import { SnapshotTab } from "./snapshot-tab";
 import { StageStepper } from "./stage-stepper";
+import { TeamTab } from "./team-tab";
 import { useBrandState } from "./use-brand-state";
 import { AgentAvatar } from "./wordmark";
 
-type Tab = "brief" | "snapshot" | "jobs";
+type Tab = "brief" | "snapshot" | "team" | "jobs";
 
 const RESUME_STARTERS = ["What's missing from my brief?", "What should I do next?"];
 
@@ -103,7 +105,11 @@ function BrandName({ id, name }: { id: string; name: string }) {
 }
 
 export function BrandWorkspace({ initial }: { initial: BrandState }) {
-  const { state, refresh, flash } = useBrandState(initial);
+  return <BrandWorkspaceView key={initial.brand.id} initial={initial} />;
+}
+
+function BrandWorkspaceView({ initial }: { initial: BrandState }) {
+  const { state, refresh, refreshFailed, flash, rememberChatMessage, hasPendingChatReply } = useBrandState(initial);
   const searchParams = useSearchParams();
   // Returning from checkout (?job=…) opens that job.
   const [tab, setTab] = useState<Tab>(() => (searchParams.get("job") ? "jobs" : "brief"));
@@ -118,9 +124,11 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
   const [editingSpec, setEditingSpec] = useState(false);
   const [pendingUser, setPendingUser] = useState<string | null>(null);
   const [streaming, setStreaming] = useState<StreamingReply | null>(null);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ text: string; retry: string } | null>(null);
+  const [retryingRefresh, startRefresh] = useTransition();
   const abort = useRef<AbortController | null>(null);
-  const busy = Boolean(streaming || pendingUser);
+  useEffect(() => () => abort.current?.abort(), []);
   const brandId = state.brand.id;
 
   const viewJob = useCallback((id: string) => {
@@ -139,7 +147,8 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
 
   const send = useCallback(
     async (text: string) => {
-      if (busy) return;
+      if (abort.current) return;
+      setBusy(true);
       setError(null);
       setPendingUser(text);
       setMobilePanel(false);
@@ -148,6 +157,7 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
       const reply: StreamingReply = { text: "", chips: [], nextSteps: [], jobRefs: [], activity: null };
       setStreaming({ ...reply });
       let failed: string | null = null;
+      let savedReply: Message | undefined;
 
       try {
         const res = await fetch("/api/chat", {
@@ -173,6 +183,7 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
               const e = JSON.parse(part.slice(6)) as ChatEvent;
               switch (e.type) {
                 case "user_message":
+                  rememberChatMessage(e.message);
                   setPendingUser(null);
                   break;
                 case "text":
@@ -193,7 +204,11 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
                 case "next_steps":
                   reply.nextSteps = e.steps;
                   break;
+                case "done":
+                  savedReply = e.message;
+                  break;
                 case "error":
+                  savedReply = e.message;
                   failed = e.error;
                   break;
               }
@@ -204,13 +219,18 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
       } catch {
         if (!controller.signal.aborted) failed = "Connection lost.";
       }
+      if (savedReply) {
+        rememberChatMessage(savedReply);
+        setStreaming(null);
+      }
       await refresh();
       setPendingUser(null);
       setStreaming(null);
+      setBusy(false);
       abort.current = null;
       if (failed && !controller.signal.aborted) setError({ text: failed, retry: text });
     },
-    [brandId, busy, refresh],
+    [brandId, refresh, rememberChatMessage],
   );
 
   const onNextStep = useCallback((s: NextStep) => (s.kind === "invite" ? setShare("invite") : send(NEXT_STEP_PROMPTS[s.kind])), [send]);
@@ -220,6 +240,7 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
   const tabs: { key: Tab; label: string; count?: number }[] = [
     { key: "brief", label: "Brief" },
     { key: "snapshot", label: "Snapshot" },
+    { key: "team", label: "Team" },
     { key: "jobs", label: "Jobs", count: state.jobs.filter((j) => !["cancelled", "accepted"].includes(j.status)).length },
   ];
 
@@ -246,8 +267,8 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
             <ShareIcon />
             Share
           </button>
-          <button onClick={() => setMobilePanel(true)} className="flex min-h-9 items-center gap-1.5 rounded-lg border border-line-strong px-3 text-[13px] font-medium lg:hidden">
-            Brief
+          <button onClick={() => setMobilePanel(true)} aria-expanded={mobilePanel} aria-controls="brand-panel" className="flex min-h-9 items-center gap-1.5 rounded-lg border border-line-strong px-3 text-[13px] font-medium lg:hidden">
+            Brand panel
           </button>
         </div>
       </header>
@@ -303,33 +324,62 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
             </div>
           </div>
           <div className="mx-auto w-full max-w-[640px] px-4 pb-6 md:px-6">
+            {refreshFailed && hasPendingChatReply && (
+              <div className="mb-2 flex flex-wrap items-center gap-x-2 text-[13px]">
+                <p role="status" className="text-ink-2">Couldn’t refresh the conversation.</p>
+                <button type="button" disabled={retryingRefresh} onClick={() => startRefresh(refresh)} className="min-h-10 font-medium underline underline-offset-2 disabled:opacity-50">
+                  {retryingRefresh ? "Refreshing…" : "Retry refresh"}
+                </button>
+              </div>
+            )}
             <Composer onSend={send} busy={busy} onStop={() => abort.current?.abort()} autoFocus={empty} />
           </div>
         </section>
 
         {/* Brand panel */}
         <aside
+          id="brand-panel"
           className={`${mobilePanel ? "flex" : "hidden"} min-h-0 w-full flex-col border-divider bg-panel lg:flex lg:w-[380px] lg:shrink-0 lg:border-l`}
           aria-label="Brand panel"
         >
-          <div className="flex items-center gap-1 px-6 pt-5" role="tablist">
-            <button onClick={() => setMobilePanel(false)} className="mr-1 text-[13px] text-ink-2 lg:hidden">
+          <div className="px-4 pt-3 lg:px-6 lg:pt-5">
+            <button onClick={() => setMobilePanel(false)} className="mb-1 min-h-10 text-[13px] text-ink-2 lg:hidden">
               ‹ Chat
             </button>
-            {tabs.map((t) => (
-              <button
-                key={t.key}
-                role="tab"
-                aria-selected={tab === t.key}
-                onClick={() => setTab(t.key)}
-                className={`rounded-lg px-2.5 py-1.5 text-[13px] ${tab === t.key ? "bg-tab font-medium text-ink" : "text-ink-3 hover:text-ink"}`}
-              >
-                {t.label}
-                {t.count ? <span className="ml-1.5 font-mono text-[11px] text-accent-text">{t.count}</span> : null}
-              </button>
-            ))}
+            <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="Brand workspace">
+              {tabs.map((t, index) => (
+                <button
+                  key={t.key}
+                  id={`brand-tab-${t.key}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === t.key}
+                  aria-controls="brand-tab-content"
+                  tabIndex={tab === t.key ? 0 : -1}
+                  onClick={() => setTab(t.key)}
+                  onKeyDown={(event) => {
+                    let nextIndex: number;
+                    switch (event.key) {
+                      case "Home": nextIndex = 0; break;
+                      case "End": nextIndex = tabs.length - 1; break;
+                      case "ArrowLeft": nextIndex = (index - 1 + tabs.length) % tabs.length; break;
+                      case "ArrowRight": nextIndex = (index + 1) % tabs.length; break;
+                      default: return;
+                    }
+                    event.preventDefault();
+                    const next = tabs[nextIndex];
+                    setTab(next.key);
+                    event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`#brand-tab-${next.key}`)?.focus();
+                  }}
+                  className={`min-h-10 rounded-lg px-2.5 py-1.5 text-[13px] lg:min-h-0 ${tab === t.key ? "bg-tab font-medium text-ink" : "text-ink-3 hover:text-ink"}`}
+                >
+                  {t.label}
+                  {t.count ? <span className="ml-1.5 font-mono text-[11px] text-accent-text">{t.count}</span> : null}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 pt-[22px] pb-7" role="tabpanel">
+          <div id="brand-tab-content" className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pt-[22px] pb-7 lg:px-6" role="tabpanel" aria-labelledby={`brand-tab-${tab}`}>
             {tab === "brief" && (
               <>
                 <ScoreCard
@@ -344,6 +394,7 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
               </>
             )}
             {tab === "snapshot" && <SnapshotTab jobs={state.jobs} onNextStep={onNextStep} busy={busy} />}
+            {tab === "team" && <TeamTab state={state} onRefresh={refresh} onInvite={() => setShare("invite")} refreshFailed={refreshFailed} />}
             {tab === "jobs" && (
               <JobsTab
                 jobs={state.jobs}
