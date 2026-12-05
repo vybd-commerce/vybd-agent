@@ -171,7 +171,6 @@ export async function approveJob(ctx: Ctx, jobId: string): Promise<{ job: JobVie
   const def = jobType(job.type);
   const back = `${appUrl()}/brands/${brand.id}?job=${job.id}`;
   let checkoutUrl: string;
-  let checkoutSessionId: string | undefined;
   if (devCheckoutAllowed()) {
     checkoutUrl = `${appUrl()}/dev/checkout/${job.id}`;
   } else {
@@ -193,28 +192,21 @@ export async function approveJob(ctx: Ctx, jobId: string): Promise<{ job: JobVie
       cancel_url: back,
     });
     checkoutUrl = session.url!;
-    checkoutSessionId = session.id;
+    await db.update(schema.jobs).set({ stripeCheckoutSession: session.id }).where(eq(schema.jobs.id, jobId));
   }
-  await withOwnedBrandLock(ctx, brand.id, async (tx) => {
-    if (checkoutSessionId) {
-      await tx.update(schema.jobs).set({ stripeCheckoutSession: checkoutSessionId }).where(eq(schema.jobs.id, jobId));
-    }
-    await addEvent(jobId, "progress", { note: "Checkout opened", checkout: true }, "user", ctx.userId, tx);
-  });
-  return { job: await getJob(ctx, jobId), checkoutUrl };
+  await addEvent(jobId, "progress", { note: "Checkout opened", checkout: true }, "user", ctx.userId);
+  const current = await getJob(ctx, jobId);
+  // The owner may have changed while the checkout was being prepared.
+  await getOwnedBrand(ctx, brand.id);
+  return { job: current, checkoutUrl };
 }
 
 /** Called by the Stripe webhook (or the dev checkout) once payment succeeds. Idempotent. */
-export async function markJobPaid(jobId: string, paymentIntent: string | null, owner?: Ctx) {
+export async function markJobPaid(jobId: string, paymentIntent: string | null) {
   const job = await loadJob(jobId);
-  async function approve(tx?: Transaction) {
-    const current = tx ? await loadJob(jobId, tx) : job;
-    if (current.status !== "quoted") return false;
-    await transition(jobId, "approved", "system", { set: { stripePaymentIntent: paymentIntent }, note: "Payment received" }, tx);
-    return true;
-  }
-  const approved = owner ? await withOwnedBrandLock(owner, job.brandId, approve) : await approve();
-  return approved ? startJob(jobId) : job;
+  if (job.status !== "quoted") return job; // already processed
+  await transition(jobId, "approved", "system", { set: { stripePaymentIntent: paymentIntent }, note: "Payment received" });
+  return startJob(jobId);
 }
 
 async function startJob(jobId: string) {

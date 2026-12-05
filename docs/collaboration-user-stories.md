@@ -14,18 +14,8 @@ TL;DR: Friends build one brand together. The owner sends an invite link, each me
 
 Not in v1: real-time co-editing of the brief, equity/splits, private lane threads, email or WhatsApp notifications.
 
-## C5 ownership transfer follow-ups
+## C5 Brand Builder ownership transfer
 
-### Stripe Checkout approval
+C5 can transfer ownership of an unlinked brand. For a linked brand, Vybd acts as the local owner and Builder authorizes against the remote owner. The published Builder API has no supported ownership handoff. The Team tab explains the restriction, and the server rejects linked transfers before changing ownership or membership. [Vybd Builder sync](../src/lib/services/builder-sync.ts) · [Builder brand routes](https://github.com/vybd-commerce/vybd-brand-builder/blob/main/packages/server/src/server/routes/brands.py) · [Builder authorization](https://github.com/vybd-commerce/vybd-brand-builder/blob/main/packages/server/src/server/auth.py)
 
-For a paid quote, the current owner can open Stripe Checkout. The job remains quoted until a paid event arrives. The webhook uses the job ID from the signed event to move the job forward. It does not bind the session to the current brand owner. A hosted link issued before a transfer can therefore still pay for a quoted job after the transfer. The local test checkout verifies current ownership when the user submits payment. [Job approval](../src/lib/services/jobs.ts) · [Stripe webhook](../src/app/api/stripe/webhook/route.ts) · [Test checkout](../src/app/dev/checkout/%5BjobId%5D/page.tsx)
-
-Product needs to decide whether an issued hosted Checkout remains an approval for the brand or whether the incoming owner must approve again. If approvals are revoked at transfer, the implementation needs to account for every outstanding session and define what happens if payment completes while a session is being expired. Stripe supports expiring open sessions. Completed or in-flight payments need an explicit fulfillment or reconciliation policy. C5 retains the current payment behavior pending that decision. [Stripe session expiry](https://docs.stripe.com/api/checkout/sessions/expire)
-
-### Brand Builder ownership and provisioning
-
-Vybd derives its Builder acting user from the local brand owner. Builder checks the remote owner, and the published brand routes expose no supported ownership handoff. The Team tab explains the restriction for linked brands, and the server rejects transfer before changing ownership or membership. [Vybd Builder sync](../src/lib/services/builder-sync.ts) · [Builder brand routes](https://github.com/vybd-commerce/vybd-brand-builder/blob/main/packages/server/src/server/routes/brands.py) · [Builder authorization](https://github.com/vybd-commerce/vybd-brand-builder/blob/main/packages/server/src/server/auth.py)
-
-When provisioning races a transfer on an unlinked brand, Vybd attaches the remote brand only if the local owner still matches. The remote create can finish first under the previous owner and leave a brand with no Vybd link. The Builder team needs to provide supported idempotent provisioning and a way to reconcile or retire an abandoned attempt. For linked transfer, the integration needs an authorized, retry-safe handoff that verifies the expected current owner, preserves the same Builder brand and its brief and research history, and reports the resulting owner so Vybd can reconcile partial failures. Verify these contracts against the deployed Builder service before enabling linked transfers.
-
-Vybd rechecks membership before sending a user-initiated Builder mutation and before committing its local result. A Builder request already in flight may finish remotely. An atomic revocation guarantee across both services would require a Builder-side authorization contract.
+Enabling linked transfer requires a supported, retry-safe Builder operation that verifies the expected owner, hands off the existing brand with its brief and research history intact, and lets Vybd verify the resulting owner. If provisioning races an unlinked transfer, Vybd refuses to attach a Builder brand created under the previous owner. Builder needs a supported way to reconcile that unattached remote brand.
