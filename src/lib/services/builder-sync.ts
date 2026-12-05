@@ -2,7 +2,8 @@ import { and, desc, eq, isNull } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { type BriefFields, isFilled } from "@/lib/brief";
 import { builder, builderEnabled } from "@/lib/builder/client";
-import { NotFoundError } from "./context";
+import { InvalidStateError, NotFoundError, type Ctx } from "./context";
+import { getMemberBrand } from "./brands";
 import { emitBrandEvent } from "./events";
 
 /**
@@ -32,11 +33,14 @@ export async function ensureBuilderBrand(brandId: string): Promise<BuilderLink> 
   const [won] = await db
     .update(schema.brands)
     .set({ builderBrandId: id })
-    .where(and(eq(schema.brands.id, brandId), isNull(schema.brands.builderBrandId)))
+    .where(and(eq(schema.brands.id, brandId), eq(schema.brands.ownerId, brand.ownerId), isNull(schema.brands.builderBrandId)))
     .returning({ id: schema.brands.id });
   if (!won) {
     const linked = await db.query.brands.findFirst({ where: eq(schema.brands.id, brandId) });
-    return { builderBrandId: linked!.builderBrandId!, actAs };
+    if (!linked?.builderBrandId || linked.ownerId !== brand.ownerId) {
+      throw new InvalidStateError("Brand ownership changed during Builder setup. Try again.");
+    }
+    return { builderBrandId: linked.builderBrandId, actAs };
   }
   const link = { builderBrandId: id, actAs };
 
@@ -50,9 +54,10 @@ export async function ensureBuilderBrand(brandId: string): Promise<BuilderLink> 
 }
 
 /** Write changed fields to the builder. Cleared fields are sent empty. Returns the builder version. */
-export async function pushBrief(brandId: string, changed: BriefFields, source: string): Promise<number | null> {
+export async function pushBrief(brandId: string, changed: BriefFields, source: string, ctx?: Ctx): Promise<number | null> {
   if (!builderEnabled()) return null;
   const link = await ensureBuilderBrand(brandId);
+  if (ctx) await getMemberBrand(ctx, brandId);
   const { version } = await builder().putBrief(link.actAs, link.builderBrandId, changed, source);
   return version;
 }

@@ -3,10 +3,10 @@ import { z } from "zod";
 import { anthropic, describeAnthropicError, FALLBACK_PARAMS, MODEL } from "@/lib/anthropic";
 import { type BriefDiff, formatValue, BRIEF_FIELDS } from "@/lib/brief";
 import { chatProvider, describeOpenRouterError, type ORMessage, type ORTool, streamCompletion } from "@/lib/openrouter";
-import { listMembers, memberName, type Member } from "@/lib/services/brands";
+import { getMemberBrand, listMembers, memberName, requireBrandMembership, withBrandLock, type Member } from "@/lib/services/brands";
 import { getBrandBrief } from "@/lib/services/brief";
 import type { Ctx } from "@/lib/services/context";
-import { appendMessage, listMessages, type Message } from "@/lib/services/conversations";
+import { appendMessage, listFormerMessageAuthors, listMessages, type Message } from "@/lib/services/conversations";
 import { getFeedback } from "@/lib/services/feedback";
 import { listJobs, type JobView } from "@/lib/services/jobs";
 import { scoreFrom } from "@/lib/services/score";
@@ -120,13 +120,12 @@ ${scoreLine}
  * Rebuild model history from stored messages. Job and operator notes become assistant text.
  * On shared brands, user turns are prefixed with the author's name so the agent can tell people apart.
  */
-function toHistory(rows: Message[], members: Member[]): Anthropic.Beta.BetaMessageParam[] {
+function toHistory(rows: Message[], names: Map<string, string>): Anthropic.Beta.BetaMessageParam[] {
   const out: Anthropic.Beta.BetaMessageParam[] = [];
-  const names = members.length > 1 ? new Map(members.map((m) => [m.userId, memberName(m)])) : null;
   for (const m of rows.slice(-40)) {
     if (!m.content.trim()) continue;
     const role = m.role === "user" ? "user" : "assistant";
-    const author = names && m.role === "user" && m.authorId ? names.get(m.authorId) : undefined;
+    const author = m.role === "user" && m.authorId ? names.get(m.authorId) : undefined;
     const text =
       m.role === "operator"
         ? `(Message from a Vybd operator) ${m.content}`
@@ -160,8 +159,16 @@ export async function runChatTurn(opts: {
 }) {
   const { ctx, brandId, conversationId, emit } = opts;
   const members = await listMembers(brandId);
-  const history = toHistory(await listMessages(ctx, conversationId), members);
-  const userMessage = await appendMessage(conversationId, { role: "user", content: opts.text, authorId: ctx.userId });
+  const rows = (await listMessages(ctx, conversationId)).slice(-40);
+  const formerAuthors = await listFormerMessageAuthors(rows, members);
+  const names = new Map(members.map((m) => [m.userId, memberName(m)]));
+  for (const author of formerAuthors) names.set(author.userId, author.name);
+  const history = toHistory(rows, names.size > 1 ? names : new Map());
+  opts.signal?.throwIfAborted();
+  const userMessage = await withBrandLock(brandId, async (tx, brand) => {
+    await requireBrandMembership(ctx, brand, tx);
+    return appendMessage(conversationId, { role: "user", content: opts.text, authorId: ctx.userId }, tx);
+  });
   emit({ type: "user_message", message: userMessage });
 
   const messages: Anthropic.Beta.BetaMessageParam[] = [
@@ -201,6 +208,7 @@ export async function runChatTurn(opts: {
       if (res.toolCalls.length === 0) break;
       or.push({ role: "assistant", content: res.content || null, tool_calls: res.toolCalls });
       for (const call of res.toolCalls) {
+        opts.signal?.throwIfAborted();
         let input: unknown;
         try {
           input = JSON.parse(call.function.arguments || "{}");
@@ -225,6 +233,7 @@ export async function runChatTurn(opts: {
       text: opts.text,
       say: async (line) => {
         for (const word of line.match(/\S+\s*/g) ?? []) {
+          opts.signal?.throwIfAborted();
           text += word;
           emit({ type: "text", delta: word });
           await new Promise((r) => setTimeout(r, 30));
@@ -292,6 +301,7 @@ export async function runChatTurn(opts: {
       messages.push({ role: "assistant", content: message.content });
       const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
       for (const use of toolUses) {
+        opts.signal?.throwIfAborted();
         results.push(await executeTool(use, { ctx, brandId, emit, attachments, briefDiff, jobRefs }));
       }
       messages.push({ role: "user", content: results });
@@ -321,7 +331,10 @@ export async function runChatTurn(opts: {
     if (Object.keys(briefDiff).length) attachments.briefDiff = briefDiff;
     if (jobRefs.length) attachments.jobRefs = jobRefs;
     if (!text.trim() && Object.keys(attachments).length === 0) return null;
-    return appendMessage(conversationId, { role: "assistant", content: text.trim(), attachments });
+    return withBrandLock(brandId, async (tx, brand) => {
+      await requireBrandMembership(ctx, brand, tx);
+      return appendMessage(conversationId, { role: "assistant", content: text.trim(), attachments }, tx);
+    });
   }
 }
 
@@ -336,6 +349,7 @@ async function executeTool(
     jobRefs: string[];
   },
 ): Promise<Anthropic.Beta.BetaToolResultBlockParam> {
+  await getMemberBrand(s.ctx, s.brandId);
   const ok = (content: unknown): Anthropic.Beta.BetaToolResultBlockParam => ({
     type: "tool_result",
     tool_use_id: use.id,
