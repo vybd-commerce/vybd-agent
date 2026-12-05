@@ -75,17 +75,25 @@ type Gap = { id: string; text: string; lane: string; task?: string };
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+// Says a lane has no owner. "You own Positioning" or "a Product lane decision" must not match.
+const UNOWNED =
+  /\b(no owner|no one owns|nobody owns|nobody(?:'s| has| is)? (?:claimed|taken|picked)|unowned|unassigned|unclaimed|needs? an owner|without an owner|(?:hasn't|has not|isn't|is not|not yet|not) (?:been )?claimed|up for grabs)\b/i;
+// Says a task has stalled. A bare "this week" or "in 3 days" must not match.
+const STALLED =
+  /\b(stall(?:ed|ing)?|stuck|overdue|hasn't moved|has not moved|no progress|untouched|(?:open|sitting|waiting) (?:for )?(?:over |more than )?(?:a week|\d+ days|weeks))\b/i;
+
 /**
- * Did this reply flag the gap? True when one sentence names the lane with ownership words ("Product lane
- * still needs an owner"), or names the stalled task, or the lane with a stall word. A mention of "your
- * product" alone doesn't count, so a reply that skipped the gap leaves it to be raised on the next turn.
+ * Did this reply flag the gap? Only when one sentence names the lane (or the stalled task) and says what is
+ * wrong with it: no owner for a lane gap, stalled for a task gap. Naming the lane or task alone doesn't count,
+ * so a reply that only touched on it leaves the gap to be raised on a later turn.
  */
 export function mentionsGap(reply: string, gap: Pick<Gap, "lane" | "task">) {
   const lane = new RegExp(String.raw`\b${escape(gap.lane)}\b`, "i");
-  const cue = gap.task ? /\b(stall\w*|stuck|overdue|sitting|days|weeks?)\b/i : /\b(own\w*|claim\w*|lane|nobody|unassigned)\b/i;
-  return reply
-    .split(/(?<=[.!?\n])\s+/)
-    .some((s) => (gap.task && s.toLowerCase().includes(gap.task.toLowerCase())) || (lane.test(s) && cue.test(s)));
+  return reply.split(/(?<=[.!?\n])\s+/).some((s) => {
+    if (!gap.task) return lane.test(s) && UNOWNED.test(s);
+    const named = s.toLowerCase().includes(gap.task.toLowerCase()) || lane.test(s);
+    return named && STALLED.test(s);
+  });
 }
 
 /**

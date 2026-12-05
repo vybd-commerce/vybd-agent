@@ -1,4 +1,4 @@
-import { afterAll, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { db, schema, sql } from "@/db";
@@ -177,14 +177,59 @@ it("puts lanes and the one unowned lane in brand_state, and the agent's callout 
   );
 });
 
-it("counts a gap as raised only when a sentence actually flags it", () => {
-  expect(mentionsGap("Product lane still needs an owner. Priya could take it.", { lane: "Product" })).toBe(true);
-  expect(mentionsGap("Nobody has claimed product yet.", { lane: "Product" })).toBe(true);
-  expect(mentionsGap("Your product sounds great. Who owns the brief?", { lane: "Product" })).toBe(false);
-  expect(mentionsGap("Let's talk research next.", { lane: "Research" })).toBe(false);
-  expect(mentionsGap('"Get 3 bottle quotes" has been open a while.', { lane: "Sourcing", task: "Get 3 bottle quotes" })).toBe(true);
-  expect(mentionsGap("Sourcing has been stuck for over a week.", { lane: "Sourcing", task: "Call suppliers" })).toBe(true);
-  expect(mentionsGap("Sourcing comes later.", { lane: "Sourcing", task: "Call suppliers" })).toBe(false);
+describe("mentionsGap", () => {
+  const product = { lane: "Product" };
+  const quotes = { lane: "Sourcing", task: "Get 3 bottle quotes" };
+
+  it("counts a sentence that names the lane and says nobody owns it", () => {
+    for (const reply of [
+      "Product lane still needs an owner. Priya could take it.",
+      "Nobody has claimed Product yet.",
+      "Heads up: Product has no owner.",
+      "The Product lane is unassigned, want to take it?",
+      "Product isn't claimed yet.",
+    ]) {
+      expect(mentionsGap(reply, product), reply).toBe(true);
+    }
+  });
+
+  it("counts a sentence that names the task or lane and says it has stalled", () => {
+    for (const reply of [
+      '"Get 3 bottle quotes" has been stuck for 9 days.',
+      "Sourcing has stalled: nothing ticked in a while.",
+      "The bottle task in Sourcing has been open for over a week.",
+      '"Get 3 bottle quotes" is overdue.',
+    ]) {
+      expect(mentionsGap(reply, quotes), reply).toBe(true);
+    }
+  });
+
+  // Regressions: these name the lane or task without flagging the gap, so the gap stays unraised.
+  it("doesn't count a lane that's only named", () => {
+    for (const reply of [
+      "Got it, you own Positioning.", // a claim, seen in live testing
+      "That's a Product lane decision.", // seen in live testing
+      "Your product sounds great. Who owns the brief?",
+      "Priya owns Product now.",
+      "Let's claim shelf space for the product.",
+      "Product is next. Nobody owns the price yet.", // the ownership words are about something else
+      "Nobody owns that yet. Product looks good.", // split across sentences
+    ]) {
+      expect(mentionsGap(reply, product), reply).toBe(false);
+    }
+  });
+
+  it("doesn't count a task that's only named", () => {
+    for (const reply of [
+      '"Get 3 bottle quotes" is done.',
+      '"Get 3 bottle quotes" is due next week.',
+      "Sourcing comes later this week.",
+      "Sourcing should take about 3 days.",
+      '"Get 3 bottle quotes" is in Sourcing. It has stalled.', // stall word in a different sentence
+    ]) {
+      expect(mentionsGap(reply, quotes), reply).toBe(false);
+    }
+  });
 });
 
 it("doesn't track gaps for a solo founder", async () => {
