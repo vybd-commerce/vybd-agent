@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { redirectUriAllowed, validRedirectUri, verifyPkce } from "@/lib/oauth";
+import { checkClientSecret, redirectUriAllowed, sha256, validRedirectUri, verifyPkce } from "@/lib/oauth";
 import { ALL_SCOPES, BRAND_SCOPES, consentedScopes, narrowScopes, parseRequestedScopes, parseStoredScopes } from "@/lib/scopes";
 import { findTool, toolAllowed, TOOLS, toolsFor } from "@/lib/tools";
 
@@ -106,5 +106,29 @@ describe("scopes", () => {
     expect(toolsFor("mcp", ["brand:read"]).every((t) => t.scope === "brand:read")).toBe(true);
     expect(toolsFor("mcp", undefined)).toEqual([]);
     expect(toolsFor("web", undefined).length).toBeGreaterThan(0);
+  });
+});
+
+describe("checkClientSecret", () => {
+  const secret = "secret_test_value_12345";
+  const secretHash = sha256(secret);
+
+  it("returns true when client has no secret configured (public client)", () => {
+    expect(checkClientSecret({ secretHash: null }, null)).toBe(true);
+    expect(checkClientSecret({ secretHash: null }, "any")).toBe(true);
+  });
+
+  it("returns true when secret matches using timingSafeEqual", () => {
+    expect(checkClientSecret({ secretHash }, secret)).toBe(true);
+  });
+
+  it("returns false when secret does not match", () => {
+    expect(checkClientSecret({ secretHash }, "wrong_secret")).toBe(false);
+    expect(checkClientSecret({ secretHash }, secret.slice(0, -1))).toBe(false);
+  });
+
+  it("returns false when secret is missing or null for confidential client", () => {
+    expect(checkClientSecret({ secretHash }, null)).toBe(false);
+    expect(checkClientSecret({ secretHash }, "")).toBe(false);
   });
 });

@@ -212,7 +212,7 @@ export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null; sc
             type: "text",
             text: `${preamble}
 
-Give me a short status of ${brand ? `my brand "${brand}"` : "my most recent brand"}: call list_brands, then get_brand_brief and list_jobs for it. Reply in under 120 words: what the brief says in one line, which fields are missing, what jobs are running or done, and the one next step you'd take. End with the web link ${appUrl()}/brands/<brandId>.`,
+Give me a short status of ${brand ? `my brand "${brand}"` : "my most recent brand"}: call list_brands, then get_brand_brief, list_jobs and list_lanes for it. Reply in under 120 words: what the brief says in one line, which fields are missing, what jobs are running or done, team gaps (lanes with needsOwner: true and tasks with stalled: true, by name, or "none"), and the one next step you'd take. End with the web link ${appUrl()}/brands/<brandId>.`,
           },
         },
       ],

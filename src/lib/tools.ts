@@ -242,7 +242,15 @@ export const TOOLS = [
     headline: (lanes) => {
       if (!lanes.length) return "No lanes yet.";
       const claimed = lanes.filter((lane) => lane.ownerId !== null).length;
-      return `${lanes.length} ${lanes.length === 1 ? "lane" : "lanes"}, ${claimed} claimed.`;
+      const unowned = lanes.filter((lane) => lane.needsOwner).map((lane) => oneLine(lane.title));
+      const stalled = lanes.flatMap((lane) => lane.tasks).filter((t) => t.stalled).length;
+      return [
+        `${lanes.length} ${lanes.length === 1 ? "lane" : "lanes"}, ${claimed} claimed.`,
+        unowned.length && `Needs an owner: ${unowned.join(", ")}.`,
+        stalled && `${stalled} stalled ${stalled === 1 ? "task" : "tasks"}.`,
+      ]
+        .filter(Boolean)
+        .join(" ");
     },
   }),
   tool({
