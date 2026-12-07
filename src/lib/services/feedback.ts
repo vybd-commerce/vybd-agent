@@ -116,20 +116,39 @@ function countByWouldBuy(rows: FeedbackRow[]) {
   return counts;
 }
 
-/** Share-page feedback formatted for research jobs; excludes team test responses. */
-export async function getBrandFeedbackForResearch(brandId: string): Promise<SharePageFeedback | null> {
+/** Keep only non-team answers, and at most the newest answer per ipHash (rows are newest first). */
+function dedupedCustomerRows(rows: FeedbackRow[]): FeedbackRow[] {
+  const seen = new Set<string>();
+  const out: FeedbackRow[] = [];
+  for (const r of rows) {
+    if (r.fromTeam) continue;
+    if (r.ipHash) {
+      if (seen.has(r.ipHash)) continue;
+      seen.add(r.ipHash);
+    }
+    out.push(r);
+  }
+  return out;
+}
+
+/**
+ * Share-page feedback formatted for research jobs (non-team, deduplicated by ipHash).
+ * Unchecked: takes a bare brandId without Ctx; callers must verify brand access first
+ * or call from an internal worker job.
+ */
+export async function getBrandFeedbackForResearchUnchecked(brandId: string): Promise<SharePageFeedback | null> {
   const brand = await db.query.brands.findFirst({ where: eq(schema.brands.id, brandId) });
   if (!brand) return null;
-  const customerRows = (await loadFeedbackRows(brandId)).filter((r) => !r.fromTeam);
+  const customerRows = dedupedCustomerRows(await loadFeedbackRows(brandId));
   if (customerRows.length === 0) return null;
   return {
     shareUrl: shareUrl(brand.slug),
     total: customerRows.length,
     counts: countByWouldBuy(customerRows),
-    priceAnswers: customerRows.map((r) => r.priceAnswer).filter((p): p is string => Boolean(p)).slice(0, 30),
+    priceAnswers: customerRows.map((r) => r.priceAnswer).filter((p): p is string => Boolean(p)).slice(0, 15),
     comments: customerRows
       .filter((r) => r.comment)
-      .slice(0, 30)
+      .slice(0, 15)
       .map((r) => ({ wouldBuy: r.wouldBuy, comment: r.comment! })),
   };
 }
@@ -140,17 +159,11 @@ export async function getFeedback(ctx: Ctx, brandId: string) {
   const rows = await loadFeedbackRows(brandId);
   const counts = countByWouldBuy(rows);
   // What the Brand Score counts: no team answers, and only the latest answer per responder (rows are newest first).
-  const seen = new Set<string>();
-  const counted = { total: 0, yes: 0 };
-  for (const r of rows) {
-    if (r.fromTeam) continue;
-    if (r.ipHash) {
-      if (seen.has(r.ipHash)) continue;
-      seen.add(r.ipHash);
-    }
-    counted.total++;
-    if (r.wouldBuy === "yes") counted.yes++;
-  }
+  const external = dedupedCustomerRows(rows);
+  const counted = {
+    total: external.length,
+    yes: external.filter((r) => r.wouldBuy === "yes").length,
+  };
   return {
     published: brand.sharePublished,
     url: brand.sharePublished ? shareUrl(brand.slug) : null,

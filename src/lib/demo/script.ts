@@ -168,7 +168,7 @@ export const DEMO_CUSTOMER_RESEARCH = {
     low: 32,
     high: 55,
     sweetSpot: 38,
-    currency: "USD",
+    currency: "USD" as const,
     rationale: "Buyers anchor above drugstore rosemary oils ($15) and below Nutrafol ($88), with strongest trial intent around $36–$42 for a starter kit.",
   },
   proposedEdits: [

@@ -5,7 +5,8 @@ import { JOB_TYPE_KEYS, jobType } from "@/lib/jobs/registry";
 import { createBrand, listBrands } from "@/lib/services/brands";
 import { getBrandBrief, updateBrandBrief, type BriefSource } from "@/lib/services/brief";
 import type { Ctx } from "@/lib/services/context";
-import { createSharePage, getBrandFeedbackForResearch, getFeedback } from "@/lib/services/feedback";
+import type { ResearchTaskContext } from "@/lib/jobs/types";
+import { createSharePage, getBrandFeedbackForResearchUnchecked, getFeedback } from "@/lib/services/feedback";
 import { getOrCreateInvite } from "@/lib/services/invites";
 import { approveJob, getJob, listJobs, quoteJob, submitHostResult, type JobView } from "@/lib/services/jobs";
 import { addLaneTask, claimLane, listLanes, releaseLane, setLaneTaskDone } from "@/lib/services/lanes";
@@ -47,13 +48,15 @@ function sourceFor(surface: ToolSurface): BriefSource {
   return surface === "mcp" ? "mcp" : "chat";
 }
 
+async function taskContextFor(job: JobView, surface: ToolSurface): Promise<ResearchTaskContext | undefined> {
+  if (surface !== "mcp" || !job.awaitingHost || !jobType(job.type).researchTask) return undefined;
+  return { feedback: await getBrandFeedbackForResearchUnchecked(job.brandId) };
+}
+
 /** Strip internals the model doesn't need (events can be long). */
-async function summarizeJob(job: JobView, surface: ToolSurface = "web", opts: { includeTask?: boolean } = {}) {
+function summarizeJob(job: JobView, surface: ToolSurface = "web", taskContext?: ResearchTaskContext) {
   const def = jobType(job.type);
-  const wantTask = (opts.includeTask ?? true) && surface === "mcp" && job.awaitingHost && def.researchTask;
-  const task = wantTask
-    ? def.researchTask!(job.spec as never, { feedback: await getBrandFeedbackForResearch(job.brandId) })
-    : null;
+  const task = surface === "mcp" && job.awaitingHost && def.researchTask ? def.researchTask(job.spec as never, taskContext) : null;
   return {
     id: job.id,
     brandId: job.brandId,
@@ -154,14 +157,17 @@ export const TOOLS = [
     input: z.object({ jobId: z.string().uuid() }),
     handler: async (args, { ctx, surface }) => {
       const { job, checkoutUrl } = await approveJob(ctx, args.jobId);
-      return { ...(await summarizeJob(job, surface)), checkoutUrl };
+      return { ...summarizeJob(job, surface, await taskContextFor(job, surface)), checkoutUrl };
     },
   }),
   tool({
     name: "get_job",
     description: "Get a job's status, progress steps, recent messages and result.",
     input: z.object({ jobId: z.string().uuid() }),
-    handler: async (args, { ctx, surface }) => summarizeJob(await getJob(ctx, args.jobId), surface),
+    handler: async (args, { ctx, surface }) => {
+      const job = await getJob(ctx, args.jobId);
+      return summarizeJob(job, surface, await taskContextFor(job, surface));
+    },
   }),
   tool({
     name: "submit_job_result",
@@ -175,7 +181,7 @@ export const TOOLS = [
     surfaces: ["mcp"],
     handler: async (args, { ctx }) => {
       const job = await submitHostResult(ctx, args.jobId, args.result);
-      return { ...(await summarizeJob(job, "mcp")), delivered: true, appUrl: `${appUrl()}/brands/${job.brandId}?job=${job.id}` };
+      return { ...summarizeJob(job, "mcp"), delivered: true, appUrl: `${appUrl()}/brands/${job.brandId}?job=${job.id}` };
     },
   }),
   tool({
@@ -184,16 +190,14 @@ export const TOOLS = [
     input: z.object({ brandId }),
     brandScoped: true,
     handler: async (args, { ctx, surface }) =>
-      Promise.all(
-        (await listJobs(ctx, args.brandId)).map(async (j) => ({
-          ...(await summarizeJob(j, surface, { includeTask: false })),
-          researchTask: undefined,
-          runsOnYou: surface === "mcp" && j.awaitingHost ? "Call get_job for the research task." : undefined,
-          result: undefined,
-          messages: undefined,
-          hasResult: Boolean(j.result),
-        })),
-      ),
+      (await listJobs(ctx, args.brandId)).map((j) => ({
+        ...summarizeJob(j, surface),
+        researchTask: undefined,
+        runsOnYou: surface === "mcp" && j.awaitingHost ? "Call get_job for the research task." : undefined,
+        result: undefined,
+        messages: undefined,
+        hasResult: Boolean(j.result),
+      })),
   }),
   tool({
     name: "create_share_page",
