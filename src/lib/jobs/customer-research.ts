@@ -94,7 +94,7 @@ const MAX_COMMENT_CHARS = 300;
 const MAX_PRICE_CHARS = 80;
 
 function sanitizeVisitorText(text: string, maxChars: number): string {
-  return text.replace(/\s+/g, " ").trim().slice(0, maxChars);
+  return text.replace(/[<>]/g, "").replace(/\s+/g, " ").trim().slice(0, maxChars);
 }
 
 export function formatShareFeedback(feedback: SharePageFeedback): string {
