@@ -9,18 +9,25 @@ import { createSharePage, getFeedback } from "@/lib/services/feedback";
 import { getOrCreateInvite } from "@/lib/services/invites";
 import { approveJob, getJob, listJobs, quoteJob, submitHostResult, type JobView } from "@/lib/services/jobs";
 import { addLaneTask, claimLane, listLanes, releaseLane, setLaneTaskDone } from "@/lib/services/lanes";
+import { type Scope, SCOPES } from "@/lib/scopes";
 
 /**
  * One tool table backs every surface: our web orchestrator calls these as Anthropic tools,
  * and the MCP server exposes the same names, schemas and handlers to Claude, ChatGPT or any agent.
  */
 export type ToolSurface = "web" | "mcp";
-export type ToolContext = { ctx: Ctx; surface: ToolSurface };
+/**
+ * `scopes` is what an OAuth caller's token grants. Only the signed-in web app may leave it out and call anything;
+ * an MCP call without scopes is granted nothing.
+ */
+export type ToolContext = { ctx: Ctx; surface: ToolSurface; scopes?: readonly Scope[] };
 
 type ToolDef<S extends z.ZodObject, R> = {
   name: string;
   description: string;
   input: S;
+  /** The OAuth scope a token needs to call this tool. */
+  scope: Scope;
   /** Tools scoped to one brand get brandId injected by the web orchestrator. */
   brandScoped?: boolean;
   /** Limit a tool to some surfaces. Default: all. */
@@ -47,10 +54,14 @@ function sourceFor(surface: ToolSurface): BriefSource {
   return surface === "mcp" ? "mcp" : "chat";
 }
 
-/** Strip internals the model doesn't need (events can be long). */
-function summarizeJob(job: JobView, surface: ToolSurface = "web") {
+/** True when an MCP caller can deliver a host-run job itself (submit_job_result needs brand:write). */
+const canRunHostJobs = ({ surface, scopes }: Pick<ToolContext, "surface" | "scopes">) =>
+  surface === "mcp" && Boolean(scopes?.includes("brand:write"));
+
+/** Strip internals the model doesn't need (events can be long). Hands over a research task only to a caller that can submit it. */
+function summarizeJob(job: JobView, tc: Pick<ToolContext, "surface" | "scopes"> = { surface: "web" }) {
   const def = jobType(job.type);
-  const task = surface === "mcp" && job.awaitingHost && def.researchTask ? def.researchTask(job.spec as never) : null;
+  const task = canRunHostJobs(tc) && job.awaitingHost && def.researchTask ? def.researchTask(job.spec as never) : null;
   return {
     id: job.id,
     brandId: job.brandId,
@@ -74,14 +85,18 @@ function summarizeJob(job: JobView, surface: ToolSurface = "web") {
         ...task,
       },
     }),
-    ...(surface === "web" &&
+    ...(tc.surface === "web" &&
       job.awaitingHost && { note: "This job runs in the founder's connected assistant (Claude or Codex), not here." }),
+    ...(tc.surface === "mcp" &&
+      job.awaitingHost &&
+      !task && { note: "This job runs on a connected assistant allowed to edit brands, not on this connection." }),
   };
 }
 
 export const TOOLS = [
   tool({
     name: "list_brands",
+    scope: "brand:read",
     description: "List the signed-in user's brands with their stage. Each brand is a workspace for one idea.",
     input: z.object({}),
     handler: async (_args, { ctx }) =>
@@ -89,6 +104,7 @@ export const TOOLS = [
   }),
   tool({
     name: "create_brand",
+    scope: "brand:write",
     writes: true,
     description:
       "Create a new brand workspace for an idea. Use a working name if the founder has none yet; it can change later.",
@@ -100,6 +116,7 @@ export const TOOLS = [
   }),
   tool({
     name: "get_brand_brief",
+    scope: "brand:read",
     description:
       "Get the brand's current Brand Brief: fields, version, which fields are pending, and whether it is usable (has one-liner, customer and positioning).",
     input: z.object({ brandId }),
@@ -108,6 +125,7 @@ export const TOOLS = [
   }),
   tool({
     name: "update_brand_brief",
+    scope: "brand:write",
     writes: true,
     description: `Patch Brand Brief fields as soon as the founder gives you information. Only include fields that changed; send the complete new value for a field (arrays replace). Writes a new brief version. Fields: ${BRIEF_FIELDS.join(", ")}. Use 'asking' to mark which fields your next question is about.`,
     input: z.object({
@@ -128,6 +146,7 @@ export const TOOLS = [
   }),
   tool({
     name: "quote_job",
+    scope: "brand:write",
     writes: true,
     description: `Quote a unit of work for the brand. Creates a quoted job with price, ETA and who fulfils it; nothing is charged until the founder approves. Types: market_snapshot (${jobType("market_snapshot").deliverable}), find_suppliers (${jobType("find_suppliers").deliverable}), brand_research (${jobType("brand_research").deliverable}). Fill the spec from the brief; anything omitted is drafted from the brief.`,
     input: z.object({
@@ -141,27 +160,30 @@ export const TOOLS = [
         ),
     }),
     brandScoped: true,
-    handler: async (args, { ctx, surface }) => summarizeJob(await quoteJob(ctx, args.brandId, args.type, args.spec ?? {}), surface),
+    handler: async (args, tc) => summarizeJob(await quoteJob(tc.ctx, args.brandId, args.type, args.spec ?? {}), tc),
   }),
   tool({
     name: "approve_job",
+    scope: "jobs:approve",
     writes: true,
     description:
       "Approve a quoted job on the founder's explicit instruction. Free jobs start immediately. Paid jobs return a checkout link the founder must open to pay; never claim payment happened.",
     input: z.object({ jobId: z.string().uuid() }),
-    handler: async (args, { ctx, surface }) => {
-      const { job, checkoutUrl } = await approveJob(ctx, args.jobId);
-      return { ...summarizeJob(job, surface), checkoutUrl };
+    handler: async (args, tc) => {
+      const { job, checkoutUrl } = await approveJob(tc.ctx, args.jobId);
+      return { ...summarizeJob(job, tc), checkoutUrl };
     },
   }),
   tool({
     name: "get_job",
+    scope: "brand:read",
     description: "Get a job's status, progress steps, recent messages and result.",
     input: z.object({ jobId: z.string().uuid() }),
-    handler: async (args, { ctx, surface }) => summarizeJob(await getJob(ctx, args.jobId), surface),
+    handler: async (args, tc) => summarizeJob(await getJob(tc.ctx, args.jobId), tc),
   }),
   tool({
     name: "submit_job_result",
+    scope: "brand:write",
     writes: true,
     description:
       "Deliver a job that runs on you (approve_job or get_job returned researchTask). Pass the full result matching researchTask.resultSchema. If it's rejected, fix what the error names and submit again.",
@@ -170,21 +192,22 @@ export const TOOLS = [
       result: z.record(z.string(), z.unknown()).describe("The finished result, matching researchTask.resultSchema."),
     }),
     surfaces: ["mcp"],
-    handler: async (args, { ctx }) => {
-      const job = await submitHostResult(ctx, args.jobId, args.result);
-      return { ...summarizeJob(job, "mcp"), delivered: true, appUrl: `${appUrl()}/brands/${job.brandId}?job=${job.id}` };
+    handler: async (args, tc) => {
+      const job = await submitHostResult(tc.ctx, args.jobId, args.result);
+      return { ...summarizeJob(job, tc), delivered: true, appUrl: `${appUrl()}/brands/${job.brandId}?job=${job.id}` };
     },
   }),
   tool({
     name: "list_jobs",
+    scope: "brand:read",
     description: "List the brand's jobs with status and progress.",
     input: z.object({ brandId }),
     brandScoped: true,
-    handler: async (args, { ctx, surface }) =>
-      (await listJobs(ctx, args.brandId)).map((j) => ({
-        ...summarizeJob(j, surface),
+    handler: async (args, tc) =>
+      (await listJobs(tc.ctx, args.brandId)).map((j) => ({
+        ...summarizeJob(j, tc),
         researchTask: undefined,
-        runsOnYou: surface === "mcp" && j.awaitingHost ? "Call get_job for the research task." : undefined,
+        runsOnYou: canRunHostJobs(tc) && j.awaitingHost ? "Call get_job for the research task." : undefined,
         result: undefined,
         messages: undefined,
         hasResult: Boolean(j.result),
@@ -192,6 +215,7 @@ export const TOOLS = [
   }),
   tool({
     name: "create_share_page",
+    scope: "brand:write",
     writes: true,
     description:
       "Publish the brief as a public page that asks 'would you buy this?', the price people would pay, and an email for launch. Returns the URL to share.",
@@ -201,6 +225,7 @@ export const TOOLS = [
   }),
   tool({
     name: "invite_member",
+    scope: "brand:write",
     description:
       "Get the brand's invite link so friends can join and build it together. The link works for anyone, lasts 7 days, and the owner can reset it. Returns the URL to share.",
     input: z.object({ brandId }),
@@ -209,6 +234,7 @@ export const TOOLS = [
   }),
   tool({
     name: "list_lanes",
+    scope: "brand:read",
     description: "List the brand's lanes with their current owners and task checklists. Call this first to get lane and task IDs before making changes.",
     input: z.object({ brandId }),
     brandScoped: true,
@@ -229,6 +255,7 @@ export const TOOLS = [
   }),
   tool({
     name: "claim_lane",
+    scope: "brand:write",
     writes: true,
     description: "Claim an unassigned lane for the signed-in brand teammate.",
     input: z.object({ brandId, laneId }),
@@ -238,6 +265,7 @@ export const TOOLS = [
   }),
   tool({
     name: "release_lane",
+    scope: "brand:write",
     writes: true,
     description: "Make a lane unassigned. The lane owner or brand owner can release it.",
     input: z.object({ brandId, laneId }),
@@ -247,6 +275,7 @@ export const TOOLS = [
   }),
   tool({
     name: "add_task",
+    scope: "brand:write",
     writes: true,
     description: "Append a task to a lane's checklist. Any brand teammate can add a task.",
     input: z.object({ brandId, laneId, title: z.string().trim().min(1).max(200) }),
@@ -256,6 +285,7 @@ export const TOOLS = [
   }),
   tool({
     name: "update_task",
+    scope: "brand:write",
     writes: true,
     description: "Mark a checklist task complete or incomplete. Only the lane owner can do this.",
     input: z.object({
@@ -269,6 +299,7 @@ export const TOOLS = [
   }),
   tool({
     name: "get_feedback",
+    scope: "brand:read",
     description: "Aggregated responses from the brand's share page: would-buy counts, price answers and comments.",
     input: z.object({ brandId }),
     brandScoped: true,
@@ -284,14 +315,32 @@ export function findTool(name: string, surface?: ToolSurface) {
   return def;
 }
 
-export function toolsFor(surface: ToolSurface) {
-  return TOOLS.filter((t) => !("surfaces" in t) || !t.surfaces || (t.surfaces as ToolSurface[]).includes(surface));
+/** True when the caller's token grants the tool's scope. Web callers (no scopes) may call anything. */
+export function toolAllowed(tool: { scope: Scope }, scopes?: readonly Scope[]) {
+  return !scopes || scopes.includes(tool.scope);
+}
+
+/** Scopes to check for a call. Fails closed: only the web surface runs without scopes. */
+const effectiveScopes = (surface: ToolSurface, scopes?: readonly Scope[]) => (surface === "web" ? scopes : (scopes ?? []));
+
+/** Tools for a surface, narrowed to what the caller's scopes allow. */
+export function toolsFor(surface: ToolSurface, scopes?: readonly Scope[]) {
+  const granted = effectiveScopes(surface, scopes);
+  return TOOLS.filter(
+    (t) => (!("surfaces" in t) || !t.surfaces || (t.surfaces as ToolSurface[]).includes(surface)) && toolAllowed(t, granted),
+  );
 }
 
 /** Validate input and run a tool. Errors come back as { error } so the model can recover. */
 export async function runTool(name: string, rawInput: unknown, tc: ToolContext) {
   const def = findTool(name, tc.surface);
   if (!def) return { ok: false as const, error: `Unknown tool ${name}` };
+  if (!toolAllowed(def, effectiveScopes(tc.surface, tc.scopes))) {
+    return {
+      ok: false as const,
+      error: `${name} needs the ${def.scope} permission (“${SCOPES[def.scope]}”), which the founder didn't allow for this connection. They can do this in the Vybd web app, or disconnect and reconnect Vybd and leave that permission ticked on the consent screen.`,
+    };
+  }
   const parsed = def.input.safeParse(rawInput);
   if (!parsed.success) return { ok: false as const, error: `Invalid input: ${z.prettifyError(parsed.error)}` };
   try {
