@@ -2,27 +2,10 @@
 
 import { useState, useTransition } from "react";
 import { claimJobAction, deliverJobAction, failJobAction, postProgressAction } from "@/app/actions";
+import { buildResult, emptyItem, prefill, type Item, type Row } from "@/lib/jobs/delivery-form";
 import type { DeliveryField, DeliveryForm, JobStep } from "@/lib/jobs/types";
 import type { JobView } from "@/lib/services/jobs";
 import { JobThread } from "./jobs-tab";
-
-type Row = Record<string, string>;
-
-function getPath(obj: unknown, path: string): unknown {
-  return path.split(".").reduce<unknown>((o, k) => (o && typeof o === "object" ? (o as Record<string, unknown>)[k] : undefined), obj);
-}
-
-function setPath(obj: Record<string, unknown>, path: string, value: unknown) {
-  const keys = path.split(".");
-  let cur = obj;
-  for (const k of keys.slice(0, -1)) cur = (cur[k] ??= {}) as Record<string, unknown>;
-  cur[keys.at(-1)!] = value;
-}
-
-function coerce(field: DeliveryField, raw: string) {
-  if (field.type === "number") return raw.trim() === "" ? null : Number(raw);
-  return raw.trim();
-}
 
 function Input({ field, value, onChange }: { field: DeliveryField; value: string; onChange: (v: string) => void }) {
   const cls = "w-full rounded-lg border border-line px-2.5 py-1.5 outline-none focus:border-focus";
@@ -39,31 +22,17 @@ function Input({ field, value, onChange }: { field: DeliveryField; value: string
 }
 
 function DeliverForm({ job, form }: { job: JobView; form: DeliveryForm }) {
-  const existing = (job.result ?? {}) as Record<string, unknown>;
-  const emptyRow = () => Object.fromEntries(form.itemFields.map((f) => [f.key, ""]));
-  const [rows, setRows] = useState<Row[]>(() => {
-    const list = (existing[form.listKey] as Record<string, unknown>[] | undefined) ?? [];
-    const filled = list.map((r) => Object.fromEntries(form.itemFields.map((f) => [f.key, String(r[f.key] ?? "")])));
-    while (filled.length < form.minItems) filled.push(emptyRow());
-    return filled;
-  });
-  const [extras, setExtras] = useState<Row>(() =>
-    Object.fromEntries(form.extraFields.map((f) => [f.key, String(getPath(existing, f.key) ?? "")])),
-  );
+  // A result being reworked wins; otherwise start from what the agent drafted.
+  const fromDraft = !job.result && !!job.agentDraft;
+  const existing = (job.result ?? job.agentDraft ?? {}) as Record<string, unknown>;
+  const [initial] = useState(() => prefill(form, existing));
+  const [rows, setRows] = useState<Item[]>(initial.items);
+  const [extras, setExtras] = useState<Row>(initial.extras);
   const [json, setJson] = useState<string | null>(null);
   const [pending, start] = useTransition();
   const [error, setError] = useState<string | null>(null);
 
-  const build = () => {
-    const result: Record<string, unknown> = {
-      [form.listKey]: rows.map((r) => Object.fromEntries(form.itemFields.map((f) => [f.key, coerce(f, r[f.key] ?? "")]))),
-    };
-    for (const f of form.extraFields) {
-      const v = coerce(f, extras[f.key] ?? "");
-      if (v !== null && v !== "") setPath(result, f.key, v);
-    }
-    return result;
-  };
+  const build = () => buildResult(form, existing, rows, extras);
 
   const submit = () =>
     start(async () => {
@@ -80,7 +49,9 @@ function DeliverForm({ job, form }: { job: JobView; form: DeliveryForm }) {
   return (
     <section className="space-y-4">
       <div className="flex items-baseline justify-between">
-        <h2 className="text-[15px] font-semibold">Deliver</h2>
+        <h2 className="text-[15px] font-semibold">
+          Deliver{fromDraft && <span className="ml-2 text-[12px] font-normal text-ink-3">prefilled from the agent draft</span>}
+        </h2>
         <button className="text-[12px] text-accent-text" onClick={() => setJson(json === null ? JSON.stringify(build(), null, 2) : null)}>
           {json === null ? "Edit as JSON" : "Back to form"}
         </button>
@@ -91,6 +62,7 @@ function DeliverForm({ job, form }: { job: JobView; form: DeliveryForm }) {
         <>
           <p className="text-[13px] text-ink-2">
             {form.listLabel}: {form.minItems}–{form.maxItems}. The founder sees exactly what you enter.
+            {fromDraft && " Check the agent's work before delivering; fields not shown here (such as sources) are kept."}
           </p>
           <ol className="space-y-4">
             {rows.map((row, i) => (
@@ -106,7 +78,7 @@ function DeliverForm({ job, form }: { job: JobView; form: DeliveryForm }) {
                 <div className="grid gap-2 sm:grid-cols-2">
                   {form.itemFields.map((f) => (
                     <div key={f.key} className={f.type === "textarea" ? "sm:col-span-2" : ""}>
-                      <Input field={f} value={row[f.key] ?? ""} onChange={(v) => setRows((r) => r.map((x, j) => (j === i ? { ...x, [f.key]: v } : x)))} />
+                      <Input field={f} value={row.values[f.key] ?? ""} onChange={(v) => setRows((r) => r.map((x, j) => (j === i ? { ...x, values: { ...x.values, [f.key]: v } } : x)))} />
                     </div>
                   ))}
                 </div>
@@ -114,7 +86,7 @@ function DeliverForm({ job, form }: { job: JobView; form: DeliveryForm }) {
             ))}
           </ol>
           {rows.length < form.maxItems && (
-            <button className="h-8 rounded-lg border border-line px-3 text-[13px] font-medium hover:bg-subtle" onClick={() => setRows((r) => [...r, emptyRow()])}>
+            <button className="h-8 rounded-lg border border-line px-3 text-[13px] font-medium hover:bg-subtle" onClick={() => setRows((r) => [...r, emptyItem(form)])}>
               Add another
             </button>
           )}

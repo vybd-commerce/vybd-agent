@@ -1,7 +1,7 @@
 import { describeAnthropicError } from "@/lib/anthropic";
 import { reportError } from "@/lib/monitoring";
 import { syncedBrief } from "@/lib/services/brief";
-import { addAgentProgress, deliverJob, failJob, type Job } from "@/lib/services/jobs";
+import { addAgentProgress, deliverJob, failJob, saveAgentDraft, type Job } from "@/lib/services/jobs";
 import { jobType } from "./registry";
 
 /** Run the agent part of one in-progress job, then deliver it (or hand a hybrid draft to ops). */
@@ -18,7 +18,7 @@ export async function runJob(job: Job) {
     });
     if (def.fulfiller === "hybrid") {
       // Agent drafted it; an operator reviews and delivers from the ops console.
-      await addAgentProgress(job.id, "", "Agent draft ready for operator review");
+      await saveAgentDraft(job.id, result as Record<string, unknown>);
       console.log(`[ops] ${def.title} ${job.id} has an agent draft awaiting review`);
       return;
     }

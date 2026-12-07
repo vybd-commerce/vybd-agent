@@ -61,7 +61,8 @@ async function transition(
 
 // ---------- Reads ----------
 
-export function jobView(job: Job, events: JobEvent[]) {
+/** A job as the UI and tools see it. The agent draft is for operators only, so it is dropped unless asked for. */
+export function jobView({ agentDraft, ...job }: Job, events: JobEvent[], opts: { withDraft?: boolean } = {}) {
   const def = jobType(job.type);
   const progressSteps = events
     .filter((e) => e.kind === "progress" && e.payload.step)
@@ -74,6 +75,7 @@ export function jobView(job: Job, events: JobEvent[]) {
     steps: def.steps,
     reachedStep: reachedStepIndex(def, job.status, progressSteps),
     awaitingHost: job.hostRun && job.status === "in_progress",
+    agentDraft: opts.withDraft ? agentDraft : null,
     events,
   };
 }
@@ -87,7 +89,7 @@ export async function getJob(ctx: Ctx, jobId: string) {
     .from(schema.jobEvents)
     .where(eq(schema.jobEvents.jobId, jobId))
     .orderBy(asc(schema.jobEvents.createdAt));
-  return jobView(job, events);
+  return jobView(job, events, { withDraft: ctx.role === "operator" });
 }
 
 export async function listJobs(ctx: Ctx, brandId: string) {
@@ -397,6 +399,12 @@ export async function claimNextAgentJob(): Promise<Job | null> {
     returning id`);
   const id = rows[0]?.id;
   return id ? loadJob(id) : null;
+}
+
+/** A hybrid job's agent finished its draft. Keep it for the operator, who reviews and delivers. */
+export async function saveAgentDraft(jobId: string, draft: Record<string, unknown>) {
+  await db.update(schema.jobs).set({ agentDraft: draft, updatedAt: new Date() }).where(eq(schema.jobs.id, jobId));
+  await addAgentProgress(jobId, "", "Agent draft ready for operator review");
 }
 
 export async function addAgentProgress(jobId: string, step: string, note: string) {
