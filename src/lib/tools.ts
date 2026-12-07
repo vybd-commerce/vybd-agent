@@ -9,7 +9,7 @@ import { createSharePage, getFeedback } from "@/lib/services/feedback";
 import { getOrCreateInvite } from "@/lib/services/invites";
 import { approveJob, getJob, listJobs, quoteJob, submitHostResult, type JobView } from "@/lib/services/jobs";
 import { addLaneTask, claimLane, listLanes, releaseLane, setLaneTaskDone } from "@/lib/services/lanes";
-import type { Scope } from "@/lib/scopes";
+import { type Scope, SCOPES } from "@/lib/scopes";
 
 /**
  * One tool table backs every surface: our web orchestrator calls these as Anthropic tools,
@@ -54,10 +54,14 @@ function sourceFor(surface: ToolSurface): BriefSource {
   return surface === "mcp" ? "mcp" : "chat";
 }
 
-/** Strip internals the model doesn't need (events can be long). */
-function summarizeJob(job: JobView, surface: ToolSurface = "web") {
+/** True when an MCP caller can deliver a host-run job itself (submit_job_result needs brand:write). */
+const canRunHostJobs = ({ surface, scopes }: Pick<ToolContext, "surface" | "scopes">) =>
+  surface === "mcp" && Boolean(scopes?.includes("brand:write"));
+
+/** Strip internals the model doesn't need (events can be long). Hands over a research task only to a caller that can submit it. */
+function summarizeJob(job: JobView, tc: Pick<ToolContext, "surface" | "scopes"> = { surface: "web" }) {
   const def = jobType(job.type);
-  const task = surface === "mcp" && job.awaitingHost && def.researchTask ? def.researchTask(job.spec as never) : null;
+  const task = canRunHostJobs(tc) && job.awaitingHost && def.researchTask ? def.researchTask(job.spec as never) : null;
   return {
     id: job.id,
     brandId: job.brandId,
@@ -81,8 +85,11 @@ function summarizeJob(job: JobView, surface: ToolSurface = "web") {
         ...task,
       },
     }),
-    ...(surface === "web" &&
+    ...(tc.surface === "web" &&
       job.awaitingHost && { note: "This job runs in the founder's connected assistant (Claude or Codex), not here." }),
+    ...(tc.surface === "mcp" &&
+      job.awaitingHost &&
+      !task && { note: "This job runs on a connected assistant allowed to edit brands, not on this connection." }),
   };
 }
 
@@ -153,7 +160,7 @@ export const TOOLS = [
         ),
     }),
     brandScoped: true,
-    handler: async (args, { ctx, surface }) => summarizeJob(await quoteJob(ctx, args.brandId, args.type, args.spec ?? {}), surface),
+    handler: async (args, tc) => summarizeJob(await quoteJob(tc.ctx, args.brandId, args.type, args.spec ?? {}), tc),
   }),
   tool({
     name: "approve_job",
@@ -162,9 +169,9 @@ export const TOOLS = [
     description:
       "Approve a quoted job on the founder's explicit instruction. Free jobs start immediately. Paid jobs return a checkout link the founder must open to pay; never claim payment happened.",
     input: z.object({ jobId: z.string().uuid() }),
-    handler: async (args, { ctx, surface }) => {
-      const { job, checkoutUrl } = await approveJob(ctx, args.jobId);
-      return { ...summarizeJob(job, surface), checkoutUrl };
+    handler: async (args, tc) => {
+      const { job, checkoutUrl } = await approveJob(tc.ctx, args.jobId);
+      return { ...summarizeJob(job, tc), checkoutUrl };
     },
   }),
   tool({
@@ -172,7 +179,7 @@ export const TOOLS = [
     scope: "brand:read",
     description: "Get a job's status, progress steps, recent messages and result.",
     input: z.object({ jobId: z.string().uuid() }),
-    handler: async (args, { ctx, surface }) => summarizeJob(await getJob(ctx, args.jobId), surface),
+    handler: async (args, tc) => summarizeJob(await getJob(tc.ctx, args.jobId), tc),
   }),
   tool({
     name: "submit_job_result",
@@ -185,9 +192,9 @@ export const TOOLS = [
       result: z.record(z.string(), z.unknown()).describe("The finished result, matching researchTask.resultSchema."),
     }),
     surfaces: ["mcp"],
-    handler: async (args, { ctx }) => {
-      const job = await submitHostResult(ctx, args.jobId, args.result);
-      return { ...summarizeJob(job, "mcp"), delivered: true, appUrl: `${appUrl()}/brands/${job.brandId}?job=${job.id}` };
+    handler: async (args, tc) => {
+      const job = await submitHostResult(tc.ctx, args.jobId, args.result);
+      return { ...summarizeJob(job, tc), delivered: true, appUrl: `${appUrl()}/brands/${job.brandId}?job=${job.id}` };
     },
   }),
   tool({
@@ -196,11 +203,11 @@ export const TOOLS = [
     description: "List the brand's jobs with status and progress.",
     input: z.object({ brandId }),
     brandScoped: true,
-    handler: async (args, { ctx, surface }) =>
-      (await listJobs(ctx, args.brandId)).map((j) => ({
-        ...summarizeJob(j, surface),
+    handler: async (args, tc) =>
+      (await listJobs(tc.ctx, args.brandId)).map((j) => ({
+        ...summarizeJob(j, tc),
         researchTask: undefined,
-        runsOnYou: surface === "mcp" && j.awaitingHost ? "Call get_job for the research task." : undefined,
+        runsOnYou: canRunHostJobs(tc) && j.awaitingHost ? "Call get_job for the research task." : undefined,
         result: undefined,
         messages: undefined,
         hasResult: Boolean(j.result),
@@ -323,7 +330,7 @@ export async function runTool(name: string, rawInput: unknown, tc: ToolContext) 
   if (!toolAllowed(def, effectiveScopes(tc.surface, tc.scopes))) {
     return {
       ok: false as const,
-      error: `${name} needs the ${def.scope} permission, which this connection doesn't have. Reconnecting won't add it: the connector must be set up to request the ${def.scope} scope. Suggest the founder do this in the Vybd web app instead.`,
+      error: `${name} needs the ${def.scope} permission (“${SCOPES[def.scope]}”), which the founder didn't allow for this connection. They can do this in the Vybd web app, or disconnect and reconnect Vybd and leave that permission ticked on the consent screen.`,
     };
   }
   const parsed = def.input.safeParse(rawInput);

@@ -3,7 +3,7 @@
 import { redirect } from "next/navigation";
 import { auth } from "@/auth";
 import { createAuthCode, getClient, redirectUriAllowed } from "@/lib/oauth";
-import { formatScopes, parseRequestedScopes } from "@/lib/scopes";
+import { consentedScopes, formatScopes, parseRequestedScopes } from "@/lib/scopes";
 
 /** Re-validates the request from the form (never trust what the page rendered) and returns to the client. */
 async function parse(formData: FormData) {
@@ -27,13 +27,15 @@ export async function allowAction(formData: FormData) {
   const { p, clientId, redirectUri, back } = await parse(formData);
   const challenge = p.get("code_challenge");
   if (!challenge || p.get("code_challenge_method") !== "S256") throw new Error("PKCE required");
+  // Grant what the consent screen offered (the same parse of the same request) and the founder left ticked.
+  const scopes = consentedScopes(parseRequestedScopes(p.get("scope")), formData.getAll("scope").map(String));
+  if (!scopes.length) redirect(back({ error: "access_denied", error_description: "No permissions were allowed" }));
   const code = await createAuthCode({
     clientId,
     userId: session.user.id,
     redirectUri,
     codeChallenge: challenge,
-    // Grant exactly what the consent screen showed: the same parse of the same request.
-    scope: formatScopes(parseRequestedScopes(p.get("scope"))),
+    scope: formatScopes(scopes),
     resource: p.get("resource"),
   });
   redirect(back({ code }));

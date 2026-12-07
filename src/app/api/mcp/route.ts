@@ -3,7 +3,7 @@ import { createMcpServer } from "@/lib/mcp/server";
 import { appUrl } from "@/lib/stripe";
 import { getClient, verifyAccessToken } from "@/lib/oauth";
 import { ctxForUser } from "@/lib/services/context";
-import { BRAND_SCOPES, formatScopes } from "@/lib/scopes";
+import { ALL_SCOPES, formatScopes } from "@/lib/scopes";
 import { rateLimit, tooManyRequests } from "@/lib/rate-limit";
 
 export const maxDuration = 300;
@@ -20,8 +20,9 @@ function unauthorized() {
     headers: {
       ...cors,
       "Content-Type": "application/json",
-      // Name the scopes to ask for, so hosts that follow the MCP spec request them rather than sending none (which gets brand:read only).
-      "WWW-Authenticate": `Bearer resource_metadata="${appUrl()}/.well-known/oauth-protected-resource/api/mcp", scope="${formatScopes(BRAND_SCOPES)}"`,
+      // Name the scopes to ask for, matching the OAuth metadata, so hosts that follow the MCP spec request them rather than
+      // sending none (which gets brand:read only). The founder can untick any of them on the consent screen.
+      "WWW-Authenticate": `Bearer resource_metadata="${appUrl()}/.well-known/oauth-protected-resource/api/mcp", scope="${formatScopes(ALL_SCOPES)}"`,
     },
   });
 }

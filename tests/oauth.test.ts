@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { redirectUriAllowed, validRedirectUri, verifyPkce } from "@/lib/oauth";
-import { ALL_SCOPES, BRAND_SCOPES, narrowScopes, parseRequestedScopes, parseStoredScopes } from "@/lib/scopes";
+import { ALL_SCOPES, BRAND_SCOPES, consentedScopes, narrowScopes, parseRequestedScopes, parseStoredScopes } from "@/lib/scopes";
 import { findTool, toolAllowed, TOOLS, toolsFor } from "@/lib/tools";
 
 describe("PKCE", () => {
@@ -63,10 +63,31 @@ describe("scopes", () => {
     expect(parseStoredScopes("brand:read")).toEqual(["brand:read"]);
   });
 
+  it("fails closed on stored scopes it doesn't recognise", () => {
+    for (const raw of ["work", "brand:reed", "toString", "constructor", "openid offline_access"]) {
+      expect(parseStoredScopes(raw)).toEqual([]);
+    }
+    expect(parseStoredScopes("work brand:read")).toEqual(["brand:read"]);
+  });
+
   it("narrows on refresh but never widens", () => {
     expect(narrowScopes("brand:read", BRAND_SCOPES)).toEqual(["brand:read"]);
     expect(narrowScopes("brand:read brand:write", ["brand:read"])).toBeNull();
     expect(narrowScopes("openid", BRAND_SCOPES)).toBeNull();
+  });
+
+  it("rejects any unknown scope on refresh, even next to a granted one", () => {
+    expect(narrowScopes("brand:read bogus", ["brand:read"])).toBeNull();
+    expect(narrowScopes("bogus", ["brand:read"])).toBeNull();
+    expect(narrowScopes("toString", BRAND_SCOPES)).toBeNull();
+    expect(narrowScopes("vybd", BRAND_SCOPES)).toEqual(BRAND_SCOPES);
+    expect(narrowScopes("vybd", ["brand:read"])).toBeNull();
+  });
+
+  it("grants only requested scopes the founder left ticked", () => {
+    expect(consentedScopes(BRAND_SCOPES, ["brand:read", "brand:write"])).toEqual(["brand:read", "brand:write"]);
+    expect(consentedScopes(["brand:read"], ["brand:read", "jobs:approve"])).toEqual(["brand:read"]);
+    expect(consentedScopes(BRAND_SCOPES, [])).toEqual([]);
   });
 
   it("offers only scopes that unlock at least one tool", () => {

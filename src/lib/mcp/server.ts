@@ -8,32 +8,45 @@ import { logAgentActivity } from "@/lib/services/conversations";
 import { appUrl } from "@/lib/stripe";
 import { runTool, toolsFor } from "@/lib/tools";
 
-const MCP_PREAMBLE = `You are working with Vybd, a workspace where founders shape brand ideas into a living Brand Brief and buy real work on it (market research, supplier sourcing) from Vybd agents and operators. The brief is saved in the founder's Vybd account and shows up live in the Vybd web app.
+const INTRO = `You are working with Vybd, a workspace where founders shape brand ideas into a living Brand Brief and buy real work on it (market research, supplier sourcing) from Vybd agents and operators. The brief is saved in the founder's Vybd account and shows up live in the Vybd web app.`;
 
-Start by calling list_brands. If the founder is describing a new idea, call create_brand with a working name; if it matches an existing brand, use that one. Then run the interview below, writing to the brief with update_brand_brief as you learn things.
-
-Jobs that come back with researchTask run on you: say you're starting, do the research with your own web search, then call submit_job_result. Never invent competitors, prices or URLs.
-
-The founder can open any brand in the Vybd web app at ${appUrl()}/brands/<brandId> to see the brief, jobs and team; mention it when it helps.
-
-End every reply with one suggested next step the founder can say yes to. Once the brief is usable, offer: a market snapshot, a feedback page (create_share_page), finding suppliers, or inviting a friend to build it together (invite_member).`;
-
-/** The preamble, with a note on what this connection can't do so the agent doesn't plan around tools it can't see. */
+/**
+ * The MCP instructions, written for what this token can do: it only names tools the agent can see,
+ * and says plainly where to send the founder for the rest.
+ */
 export function mcpPreamble(scopes: readonly Scope[]) {
   const web = `${appUrl()}/brands/<brandId>`;
-  const limits: string[] = [];
-  if (!scopes.includes("brand:read")) {
-    limits.push("This connection can't read brands, briefs or jobs; only use the tools you've been given.");
-  }
-  if (!scopes.includes("brand:write")) {
-    limits.push(
-      `This connection is read-only for brands: skip any step above that creates or changes something (create_brand, update_brand_brief, quote_job, submit_job_result, create_share_page, invite_member, lanes and tasks). When the founder wants a change, send them to ${web}.`,
+  const read = scopes.includes("brand:read");
+  const write = scopes.includes("brand:write");
+  const approve = scopes.includes("jobs:approve");
+  const parts = [INTRO];
+
+  if (read && write) {
+    parts.push(
+      "Start by calling list_brands. If the founder is describing a new idea, call create_brand with a working name; if it matches an existing brand, use that one. Then run the interview below, writing to the brief with update_brand_brief as you learn things.",
+      "Jobs that come back with researchTask run on you: say you're starting, do the research with your own web search, then call submit_job_result. Never invent competitors, prices or URLs.",
     );
+  } else if (read) {
+    parts.push(
+      `This connection is read-only: it can read brands, briefs, jobs and lanes but can't change anything. Start by calling list_brands. When the founder wants to create or change something, send them to ${web}.`,
+    );
+  } else {
+    parts.push(`This connection can't read brands, briefs or jobs; only use the tools you've been given. Send the founder to ${appUrl()} for the rest.`);
   }
-  if (!scopes.includes("jobs:approve")) {
-    limits.push(`This connection can't approve jobs. After a quote, send the founder to ${web} to approve it there.`);
+
+  if (approve) {
+    parts.push("Only call approve_job on the founder's explicit instruction.");
+  } else if (write) {
+    parts.push(`This connection can't approve jobs. After a quote, send the founder to ${web} to approve it there.`);
   }
-  return limits.length ? `${MCP_PREAMBLE}\n\nPermissions: ${limits.join(" ")}` : MCP_PREAMBLE;
+
+  parts.push(`The founder can open any brand in the Vybd web app at ${web} to see the brief, jobs and team; mention it when it helps.`);
+  parts.push(
+    write
+      ? "End every reply with one suggested next step the founder can say yes to. Once the brief is usable, offer: a market snapshot, a feedback page (create_share_page), finding suppliers, or inviting a friend to build it together (invite_member)."
+      : "End every reply with one suggested next step the founder can say yes to.",
+  );
+  return parts.join("\n\n");
 }
 
 export function interviewPrompt(idea?: string, scopes: readonly Scope[] = BRAND_SCOPES) {
@@ -43,7 +56,11 @@ ${INTERVIEW_SCRIPT}
 
 ${JOBS_GUIDE}
 
-Payments: approve_job returns a checkout link for paid jobs. Give the founder the link to open; never say a payment happened.${
+${
+    scopes.includes("jobs:approve")
+      ? "Payments: approve_job returns a checkout link for paid jobs. Give the founder the link to open; never say a payment happened."
+      : "Payments: the founder approves and pays for jobs in the Vybd web app; never say a payment happened."
+  }${
     idea ? `\n\nThe founder's idea, in their words: ${idea}` : "\n\nAsk the founder what they're thinking of making."
   }`;
 }

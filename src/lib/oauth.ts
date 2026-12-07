@@ -141,7 +141,10 @@ export async function createAuthCode(input: {
 
 async function issueTokens(clientId: string, userId: string, storedScope: string | null) {
   // Normalise on every issue so tokens from before scopes existed come back with the brand scopes spelled out.
-  const scope = formatScopes(parseStoredScopes(storedScope));
+  const scopes = parseStoredScopes(storedScope);
+  // Never issue an empty grant: a blank stored scope reads back as a legacy token with all brand scopes.
+  if (!scopes.length) return { error: "invalid_scope", error_description: "No known permissions were granted" } as const;
+  const scope = formatScopes(scopes);
   const access = token("vat");
   const refresh = token("vrt");
   await db.insert(schema.oauthTokens).values({
@@ -184,28 +187,31 @@ export async function exchangeToken(params: URLSearchParams, basicAuth: { id: st
   if (grant === "refresh_token") {
     const refresh = params.get("refresh_token");
     if (!refresh) return { error: "invalid_request" };
-    // A refresh may narrow the grant (RFC 6749 §6) but never widen it. Check before rotating,
-    // so a bad scope request doesn't burn the client's refresh token.
-    const requested = params.get("scope");
-    let scope: string | null | undefined;
+    // Validate everything before rotating, so a wrong client, an expired token or a bad scope request
+    // never burns the legitimate client's refresh token.
+    const current = await db.query.oauthTokens.findFirst({
+      where: and(eq(schema.oauthTokens.refreshTokenHash, sha256(refresh)), isNull(schema.oauthTokens.revokedAt)),
+    });
+    if (!current || current.clientId !== clientId || current.createdAt.getTime() + REFRESH_TTL_S * 1000 < Date.now()) {
+      return { error: "invalid_grant" };
+    }
+    // A refresh may narrow the grant (RFC 6749 §6) but never widen it. An omitted or blank scope keeps the grant.
+    const requested = params.get("scope")?.trim();
+    let scope = current.scope;
     if (requested) {
-      const current = await db.query.oauthTokens.findFirst({
-        where: and(eq(schema.oauthTokens.refreshTokenHash, sha256(refresh)), isNull(schema.oauthTokens.revokedAt)),
-      });
-      if (!current || current.clientId !== clientId) return { error: "invalid_grant" };
       const narrowed = narrowScopes(requested, parseStoredScopes(current.scope));
       if (!narrowed) return { error: "invalid_scope", error_description: "A refresh can only ask for scopes already granted" };
       scope = formatScopes(narrowed);
     }
+    if (!parseStoredScopes(scope).length) return { error: "invalid_scope", error_description: "No known permissions were granted" };
+    // Rotate the row we checked, only if it's still live: a concurrent refresh with the same token loses here.
     const [row] = await db
       .update(schema.oauthTokens)
       .set({ revokedAt: new Date(), refreshTokenHash: null })
-      .where(and(eq(schema.oauthTokens.refreshTokenHash, sha256(refresh)), isNull(schema.oauthTokens.revokedAt)))
+      .where(and(eq(schema.oauthTokens.id, current.id), isNull(schema.oauthTokens.revokedAt)))
       .returning();
-    if (!row || row.clientId !== clientId || row.createdAt.getTime() + REFRESH_TTL_S * 1000 < Date.now()) {
-      return { error: "invalid_grant" };
-    }
-    return issueTokens(clientId, row.userId, scope ?? row.scope);
+    if (!row) return { error: "invalid_grant" };
+    return issueTokens(clientId, row.userId, scope);
   }
 
   return { error: "unsupported_grant_type" };

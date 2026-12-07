@@ -76,6 +76,75 @@ describe("OAuth token scopes", () => {
     expect((await verifyAccessToken(`Bearer ${access}`))?.scopes).toEqual(BRAND_SCOPES);
   });
 
+  async function legacyRefresh(scope: string | null, createdAt = new Date()) {
+    const refresh = `vrt_${randomBytes(32).toString("base64url")}`;
+    const [row] = await db
+      .insert(schema.oauthTokens)
+      .values({
+        accessTokenHash: sha256(`vat_${randomBytes(32).toString("base64url")}`),
+        refreshTokenHash: sha256(refresh),
+        clientId,
+        userId,
+        scope,
+        expiresAt: new Date(Date.now() - 1000),
+        createdAt,
+      })
+      .returning();
+    return { refresh, id: row.id };
+  }
+
+  const refreshWith = (refresh_token: string, extra: Record<string, string> = {}) =>
+    exchangeToken(new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token, ...extra }), null);
+
+  it("refreshes a legacy 'vybd' or null token row into all brand scopes, spelled out", async () => {
+    for (const scope of ["vybd", null]) {
+      const { refresh } = await legacyRefresh(scope);
+      const res = await refreshWith(refresh);
+      if ("error" in res) throw new Error(res.error);
+      expect(res.scope).toBe(BRAND_SCOPES.join(" "));
+      expect((await verifyAccessToken(`Bearer ${res.access_token}`))?.scopes).toEqual(BRAND_SCOPES);
+    }
+  });
+
+  it("issues no token for a stored row holding only an unknown scope", async () => {
+    const { refresh } = await legacyRefresh("work");
+    const res = await refreshWith(refresh);
+    expect("error" in res && res.error).toBe("invalid_scope");
+  });
+
+  it("keeps the grant when the refresh scope is blank", async () => {
+    const res = await tokensFor("brand:read brand:write");
+    const refreshed = await refreshWith(res.refresh_token, { scope: " " });
+    if ("error" in refreshed) throw new Error(refreshed.error);
+    expect(refreshed.scope).toBe("brand:read brand:write");
+  });
+
+  it("rejects an expired refresh token as invalid_grant, whatever scope it asks for", async () => {
+    const { refresh } = await legacyRefresh("brand:read", new Date(Date.now() - 40 * 24 * 3600 * 1000));
+    const res = await refreshWith(refresh, { scope: "jobs:approve" });
+    expect("error" in res && res.error).toBe("invalid_grant");
+  });
+
+  it("doesn't let another client burn a refresh token", async () => {
+    const other = await registerClient({ redirect_uris: [redirectUri], client_name: "Other client" });
+    if ("error" in other) throw new Error(other.error);
+    const res = await tokensFor("brand:read");
+    const stolen = await exchangeToken(
+      new URLSearchParams({ grant_type: "refresh_token", client_id: other.client_id, refresh_token: res.refresh_token }),
+      null,
+    );
+    expect("error" in stolen && stolen.error).toBe("invalid_grant");
+    const refreshed = await refreshWith(res.refresh_token);
+    if ("error" in refreshed) throw new Error(refreshed.error);
+    expect(refreshed.scope).toBe("brand:read");
+  });
+
+  it("uses a refresh token once, even when two refreshes race", async () => {
+    const res = await tokensFor("brand:read");
+    const results = await Promise.all([refreshWith(res.refresh_token), refreshWith(res.refresh_token)]);
+    expect(results.filter((r) => !("error" in r))).toHaveLength(1);
+  });
+
   it("spells out brand scopes when a legacy code is exchanged", async () => {
     expect((await tokensFor("vybd")).scope).toBe(BRAND_SCOPES.join(" "));
     expect((await tokensFor(null)).scope).toBe(BRAND_SCOPES.join(" "));

@@ -22,7 +22,7 @@ export const DEFAULT_SCOPES: Scope[] = ["brand:read"];
 /** The single scope every token used to carry. Still accepted as shorthand for all brand scopes. */
 const LEGACY_SCOPE = "vybd";
 
-const isScope = (s: string): s is Scope => s in SCOPES;
+const isScope = (s: string): s is Scope => Object.hasOwn(SCOPES, s);
 
 /** Known scopes in the string, with `vybd` expanded, in a stable order. Unknown ones (`openid`, `offline_access`, typos) are dropped. */
 function known(raw: string | null | undefined): Scope[] {
@@ -42,22 +42,30 @@ export function parseRequestedScopes(raw: string | null | undefined): Scope[] {
 }
 
 /**
- * Scopes stored on a code or token row. Null, empty or `vybd` means all brand scopes,
- * so tokens issued before scopes existed keep working.
+ * Scopes stored on a code or token row. Null or empty means all brand scopes, as does `vybd` (via known()),
+ * so tokens issued before scopes existed keep working. Anything else grants only the known scopes it names:
+ * a row holding only unknown or retired scopes gets nothing rather than escalating to all brand scopes.
  */
 export function parseStoredScopes(raw: string | null | undefined): Scope[] {
-  const scopes = known(raw);
-  return scopes.length ? scopes : [...BRAND_SCOPES];
+  if (!raw?.trim()) return [...BRAND_SCOPES];
+  return known(raw);
 }
 
 /**
  * A refresh may ask for fewer scopes than were granted (RFC 6749 §6), never more.
- * Returns null when the request names a scope outside the grant, or nothing we know.
+ * Returns null when any requested scope is outside the grant, unknown ones included.
  */
 export function narrowScopes(requested: string, granted: readonly Scope[]): Scope[] | null {
+  const parts = requested.split(/\s+/).filter(Boolean);
+  if (!parts.length || parts.some((p) => p !== LEGACY_SCOPE && !isScope(p))) return null;
   const scopes = known(requested);
-  if (!scopes.length || scopes.some((s) => !granted.includes(s))) return null;
+  if (scopes.some((s) => !granted.includes(s))) return null;
   return scopes;
+}
+
+/** What the founder ticked on the consent screen, limited to what the client asked for. */
+export function consentedScopes(requested: readonly Scope[], ticked: readonly string[]): Scope[] {
+  return requested.filter((s) => ticked.includes(s));
 }
 
 export const formatScopes = (scopes: readonly Scope[]) => scopes.join(" ");

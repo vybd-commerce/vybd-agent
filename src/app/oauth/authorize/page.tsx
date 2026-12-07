@@ -45,24 +45,29 @@ export default async function AuthorizePage({ searchParams }: PageProps<"/oauth/
       <div className="w-full max-w-[380px]">
         <Wordmark />
         <h1 className="mt-8 text-[24px] font-display font-normal tracking-[-0.015em]">Connect {name} to Vybd</h1>
-        <p className="mt-2 text-ink-2">{name} is asking to:</p>
-        <ul className="mt-3 space-y-2">
-          {scopes.map((s) => (
-            <li key={s} className="flex gap-2 text-[14px]">
-              <span aria-hidden className="text-accent">✓</span>
-              <span>{SCOPES[s]}</span>
-            </li>
-          ))}
-        </ul>
-        <p className="mt-4 text-[13px] text-ink-3">Signed in as {session.user.email}</p>
-        <div className="mt-6 flex gap-2">
-          <form action={allowAction} className="flex-1">
-            <input type="hidden" name="query" value={query} />
-            <button className="h-10 w-full rounded-full bg-accent font-medium text-accent-ink">Allow</button>
-          </form>
+        <form action={allowAction}>
+          <input type="hidden" name="query" value={query} />
+          <fieldset>
+            <legend className="mt-2 text-ink-2">{name} is asking to:</legend>
+            <ul className="mt-3 space-y-2">
+              {scopes.map((s) => (
+                <li key={s}>
+                  <label className="flex gap-2 text-[14px]">
+                    <input type="checkbox" name="scope" value={s} defaultChecked className="mt-[3px] accent-accent" />
+                    <span>{SCOPES[s]}</span>
+                  </label>
+                </li>
+              ))}
+            </ul>
+            <p className="mt-3 text-[13px] text-ink-3">Untick anything you don’t want to allow. You can do the rest in Vybd.</p>
+          </fieldset>
+          <p className="mt-4 text-[13px] text-ink-3">Signed in as {session.user.email}</p>
+          <button className="mt-6 h-10 w-full rounded-full bg-accent font-medium text-accent-ink">Allow</button>
+        </form>
+        <div className="mt-2">
           <form action={denyAction}>
             <input type="hidden" name="query" value={query} />
-            <button className="h-10 rounded-lg border border-line px-4 font-medium">Cancel</button>
+            <button className="h-10 w-full rounded-full border border-line px-4 font-medium">Cancel</button>
           </form>
         </div>
       </div>

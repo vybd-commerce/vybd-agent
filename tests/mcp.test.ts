@@ -4,11 +4,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { eq } from "drizzle-orm";
 import { db, schema, sql } from "@/db";
-import { createMcpServer } from "@/lib/mcp/server";
+import { createMcpServer, mcpPreamble } from "@/lib/mcp/server";
 import { ALL_SCOPES, type Scope } from "@/lib/scopes";
 import { createBrand } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
 import { latestConversation } from "@/lib/services/conversations";
+import { runTool } from "@/lib/tools";
 import { acceptInvite, getOrCreateInvite } from "@/lib/services/invites";
 import { listLanes, type Lane, type LaneTask } from "@/lib/services/lanes";
 
@@ -322,6 +323,30 @@ describe("MCP scopes", () => {
     expect(res.isError).toBe(true);
     const after = JSON.parse(text(await reader.callTool({ name: "get_brand_brief", arguments: { brandId } })));
     expect(after.version).toBe(before.version);
+  });
+
+  it("has runTool refuse update_brand_brief for a brand:read caller, as the REST mirror will call it", async () => {
+    const ctx: Ctx = { userId, role: "user" };
+    const before = JSON.parse(text(await reader.callTool({ name: "get_brand_brief", arguments: { brandId } })));
+    const res = await runTool("update_brand_brief", { brandId, fields: { price: "$12" } }, { ctx, surface: "mcp", scopes: ["brand:read"] });
+    expect(res.ok).toBe(false);
+    expect(!res.ok && res.error).toContain("brand:write");
+    const none = await runTool("update_brand_brief", { brandId, fields: { price: "$12" } }, { ctx, surface: "mcp" });
+    expect(none.ok).toBe(false);
+    const after = JSON.parse(text(await reader.callTool({ name: "get_brand_brief", arguments: { brandId } })));
+    expect(after.version).toBe(before.version);
+  });
+
+  it("only names tools a token can call in its instructions", () => {
+    const readOnly = mcpPreamble(["brand:read"]);
+    for (const name of ["create_brand", "update_brand_brief", "submit_job_result", "create_share_page", "invite_member", "approve_job"]) {
+      expect(readOnly).not.toContain(name);
+    }
+    expect(readOnly).not.toContain("After a quote");
+    const writer = mcpPreamble(["brand:read", "brand:write"]);
+    expect(writer).toContain("update_brand_brief");
+    expect(writer).toContain("can't approve jobs");
+    expect(mcpPreamble(ALL_SCOPES)).not.toContain("can't");
   });
 
   it("lets a brand:write token quote but not approve without jobs:approve", async () => {
