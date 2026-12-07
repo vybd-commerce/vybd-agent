@@ -6,6 +6,7 @@ import { RateLimitError, type Ctx } from "@/lib/services/context";
 import { createSharePage, FEEDBACK_RATE_LIMIT, getFeedback, getPublicPage, submitFeedback } from "@/lib/services/feedback";
 import { approveJob, cancelJob, deliverJob, getJob, markJobPaid, quoteJob } from "@/lib/services/jobs";
 import { runTool } from "@/lib/tools";
+import { BRAND_SCOPES } from "@/lib/scopes";
 
 let ctx: Ctx;
 let other: Ctx;
@@ -169,14 +170,14 @@ describe("share page", () => {
 
 describe("tool table", () => {
   it("validates input before touching data", async () => {
-    const res = await runTool("update_brand_brief", { brandId: "nope", fields: {} }, { ctx, surface: "mcp" });
+    const res = await runTool("update_brand_brief", { brandId: "nope", fields: {} }, { ctx, surface: "mcp", scopes: BRAND_SCOPES });
     expect(res.ok).toBe(false);
   });
 
   it("writes MCP edits with source mcp", async () => {
-    const created = await runTool("create_brand", { name: "Via MCP" }, { ctx, surface: "mcp" });
+    const created = await runTool("create_brand", { name: "Via MCP" }, { ctx, surface: "mcp", scopes: BRAND_SCOPES });
     const brandId = (created as { result: { id: string } }).result.id;
-    await runTool("update_brand_brief", { brandId, fields: { oneLiner: "x" } }, { ctx, surface: "mcp" });
+    await runTool("update_brand_brief", { brandId, fields: { oneLiner: "x" } }, { ctx, surface: "mcp", scopes: BRAND_SCOPES });
     const row = await db.query.briefVersions.findFirst({ where: (t, { and, eq }) => and(eq(t.brandId, brandId), eq(t.version, 1)) });
     expect(row?.source).toBe("mcp");
   });
