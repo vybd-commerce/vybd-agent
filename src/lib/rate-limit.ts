@@ -24,6 +24,21 @@ export function clientIp(headers: Headers) {
   return headers.get("x-forwarded-for")?.split(",")[0]?.trim() || headers.get("x-real-ip") || "unknown";
 }
 
+/**
+ * Trusted client IP for public-endpoint rate limiting.
+ * Reads the last (proxy-appended) hop of x-forwarded-for so client-supplied
+ * leading entries cannot spoof a fresh bucket, falling back to x-real-ip.
+ */
+export function trustedClientIp(headers: Headers): string | null {
+  const forwarded = headers
+    .get("x-forwarded-for")
+    ?.split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .pop();
+  return forwarded || headers.get("x-real-ip")?.trim() || null;
+}
+
 export function tooManyRequests(retryAfter: number, headers: Record<string, string> = {}) {
   return Response.json(
     { error: "rate_limited", error_description: "Too many requests. Try again shortly." },

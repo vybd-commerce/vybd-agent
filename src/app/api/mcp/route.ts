@@ -3,6 +3,7 @@ import { createMcpServer } from "@/lib/mcp/server";
 import { appUrl } from "@/lib/stripe";
 import { getClient, verifyAccessToken } from "@/lib/oauth";
 import { ctxForUser } from "@/lib/services/context";
+import { ALL_SCOPES, formatScopes } from "@/lib/scopes";
 import { rateLimit, tooManyRequests } from "@/lib/rate-limit";
 
 export const maxDuration = 300;
@@ -19,7 +20,9 @@ function unauthorized() {
     headers: {
       ...cors,
       "Content-Type": "application/json",
-      "WWW-Authenticate": `Bearer resource_metadata="${appUrl()}/.well-known/oauth-protected-resource/api/mcp"`,
+      // Name the scopes to ask for, matching the OAuth metadata, so hosts that follow the MCP spec request them rather than
+      // sending none (which gets brand:read only). The founder can untick any of them on the consent screen.
+      "WWW-Authenticate": `Bearer resource_metadata="${appUrl()}/.well-known/oauth-protected-resource/api/mcp", scope="${formatScopes(ALL_SCOPES)}"`,
     },
   });
 }
@@ -34,7 +37,7 @@ async function handle(req: Request) {
   if (!limit.ok) return tooManyRequests(limit.retryAfter, cors);
 
   const client = await getClient(token.clientId);
-  const server = createMcpServer(ctx, { clientName: client?.name });
+  const server = createMcpServer(ctx, { clientName: client?.name, scopes: token.scopes });
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   await server.connect(transport);
   const res = await transport.handleRequest(req);

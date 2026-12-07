@@ -3,9 +3,11 @@ import { desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db, schema } from "@/db";
 import { BRIEF_FIELDS, type BriefFieldKey, type BriefFields } from "@/lib/brief";
+import type { SharePageFeedback } from "@/lib/jobs/types";
+import { rateLimit } from "@/lib/rate-limit";
 import { appUrl } from "@/lib/stripe";
 import type { Ctx } from "./context";
-import { NotFoundError } from "./context";
+import { NotFoundError, RateLimitError } from "./context";
 import { advanceStage, getBrand, getBrandBySlug, getMemberBrand, isMember } from "./brands";
 import { latestBrief } from "./brief";
 import { emitBrandEvent } from "./events";
@@ -56,6 +58,9 @@ export function hashIp(ip: string, brandId: string) {
   return createHash("sha256").update(`${process.env.AUTH_SECRET ?? "vybd"}:${brandId}:${ip}`).digest("hex").slice(0, 32);
 }
 
+export const FEEDBACK_RATE_LIMIT = 10;
+export const FEEDBACK_WINDOW_SEC = 3600;
+
 export async function submitFeedback(
   slug: string,
   input: z.infer<typeof feedbackInputSchema>,
@@ -63,42 +68,102 @@ export async function submitFeedback(
 ) {
   const brand = await getBrandBySlug(slug);
   if (!brand || !brand.sharePublished) throw new NotFoundError("Page not found");
+
   const data = feedbackInputSchema.parse(input);
   const fromTeam = Boolean(who.userId && (brand.ownerId === who.userId || (await isMember(brand.id, who.userId))));
+  const ip = who.ip?.trim() || null;
+  const ipHash = ip ? hashIp(ip, brand.id) : null;
+
+  if (!fromTeam) {
+    const rateKey = ipHash
+      ? `feedback:${brand.id}:${ipHash}`
+      : who.userId
+        ? `feedback:${brand.id}:user:${who.userId}`
+        : null;
+    if (rateKey) {
+      const limit = await rateLimit(rateKey, FEEDBACK_RATE_LIMIT, FEEDBACK_WINDOW_SEC);
+      if (!limit.ok) {
+        throw new RateLimitError(limit.retryAfter);
+      }
+    }
+  }
+
   await db.insert(schema.feedback).values({
     brandId: brand.id,
     wouldBuy: data.wouldBuy,
     priceAnswer: data.priceAnswer || null,
     comment: data.comment || null,
     email: data.email || null,
-    ipHash: who.ip ? hashIp(who.ip, brand.id) : null,
+    ipHash,
     fromTeam,
   });
   await emitBrandEvent(brand.id, { type: "feedback" });
 }
 
-/** Aggregated responses: counts by answer, plus recent comments and price answers. */
-export async function getFeedback(ctx: Ctx, brandId: string) {
-  const brand = await getBrand(ctx, brandId);
-  const rows = await db
+type FeedbackRow = typeof schema.feedback.$inferSelect;
+
+async function loadFeedbackRows(brandId: string) {
+  return db
     .select()
     .from(schema.feedback)
     .where(eq(schema.feedback.brandId, brandId))
     .orderBy(desc(schema.feedback.createdAt));
+}
+
+function countByWouldBuy(rows: FeedbackRow[]) {
   const counts = { yes: 0, maybe: 0, no: 0 };
   for (const r of rows) counts[r.wouldBuy]++;
-  // What the Brand Score counts: no team answers, and only the latest answer per responder (rows are newest first).
+  return counts;
+}
+
+/** Keep only non-team answers, and at most the newest answer per ipHash (rows are newest first). */
+function dedupedCustomerRows(rows: FeedbackRow[]): FeedbackRow[] {
   const seen = new Set<string>();
-  const counted = { total: 0, yes: 0 };
+  const out: FeedbackRow[] = [];
   for (const r of rows) {
     if (r.fromTeam) continue;
     if (r.ipHash) {
       if (seen.has(r.ipHash)) continue;
       seen.add(r.ipHash);
     }
-    counted.total++;
-    if (r.wouldBuy === "yes") counted.yes++;
+    out.push(r);
   }
+  return out;
+}
+
+/**
+ * Share-page feedback formatted for research jobs (non-team, deduplicated by ipHash).
+ * Unchecked: takes a bare brandId without Ctx; callers must verify brand access first
+ * or call from an internal worker job.
+ */
+export async function getBrandFeedbackForResearchUnchecked(brandId: string): Promise<SharePageFeedback | null> {
+  const brand = await db.query.brands.findFirst({ where: eq(schema.brands.id, brandId) });
+  if (!brand) return null;
+  const customerRows = dedupedCustomerRows(await loadFeedbackRows(brandId));
+  if (customerRows.length === 0) return null;
+  return {
+    shareUrl: shareUrl(brand.slug),
+    total: customerRows.length,
+    counts: countByWouldBuy(customerRows),
+    priceAnswers: customerRows.map((r) => r.priceAnswer).filter((p): p is string => Boolean(p)).slice(0, 15),
+    comments: customerRows
+      .filter((r) => r.comment)
+      .slice(0, 15)
+      .map((r) => ({ wouldBuy: r.wouldBuy, comment: r.comment! })),
+  };
+}
+
+/** Aggregated responses: counts by answer, plus recent comments and price answers. */
+export async function getFeedback(ctx: Ctx, brandId: string) {
+  const brand = await getBrand(ctx, brandId);
+  const rows = await loadFeedbackRows(brandId);
+  const counts = countByWouldBuy(rows);
+  // What the Brand Score counts: no team answers, and only the latest answer per responder (rows are newest first).
+  const external = dedupedCustomerRows(rows);
+  const counted = {
+    total: external.length,
+    yes: external.filter((r) => r.wouldBuy === "yes").length,
+  };
   return {
     published: brand.sharePublished,
     url: brand.sharePublished ? shareUrl(brand.slug) : null,

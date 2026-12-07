@@ -48,4 +48,35 @@ describe("demo interview", () => {
     expect(brief.pending).toEqual([]);
     expect(nextSteps).toContain("market_snapshot");
   });
+
+  it("saves customer answers during the interview and quotes customer_research only on explicit requests", async () => {
+    const brand = await createBrand(ctx, { name: "Demo Customer" });
+    await runTool("update_brand_brief", { brandId: brand.id, fields: { oneLiner: "Scalp oil" }, asking: ["customer"] }, { ctx, surface: "web" });
+
+    const quoted: unknown[] = [];
+    await runDemoTurn({
+      ctx,
+      brandId: brand.id,
+      text: "busy moms, my customers are 30–45",
+      say: async () => {},
+      call: async (name, input) => {
+        if (name === "quote_job") quoted.push(input);
+        return runTool(name, { ...input, brandId: brand.id }, { ctx, surface: "web" });
+      },
+    });
+    expect(quoted).toEqual([]);
+    expect((await getBrandBrief(ctx, brand.id)).fields.customer).toBe("busy moms, my customers are 30–45");
+
+    await runDemoTurn({
+      ctx,
+      brandId: brand.id,
+      text: "research my customers",
+      say: async () => {},
+      call: async (name, input) => {
+        if (name === "quote_job") quoted.push(input);
+        return runTool(name, { ...input, brandId: brand.id }, { ctx, surface: "web" });
+      },
+    });
+    expect(quoted).toEqual([{ type: "customer_research" }]);
+  });
 });

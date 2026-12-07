@@ -7,6 +7,7 @@ import { type Ctx, ForbiddenError, NotFoundError } from "./context";
 import { builderEnabled } from "@/lib/builder/client";
 import { ensureBuilderBrand } from "./builder-sync";
 import { emitBrandEvent } from "./events";
+import { createDefaultLanes } from "./lanes";
 
 const slugSuffix = customAlphabet("abcdefghijkmnpqrstuvwxyz23456789", 6);
 
@@ -42,6 +43,7 @@ export async function createBrand(ctx: Ctx, input: { name?: string }) {
     .returning();
   await db.insert(schema.brandMembers).values({ brandId: brand.id, userId: ctx.userId, role: "owner" });
   await db.insert(schema.briefVersions).values({ brandId: brand.id, version: 0, fields: {}, source: "chat" });
+  await createDefaultLanes(brand.id);
   // Link the Brand Builder brand now; if the builder is down, the first brief read or write retries.
   if (builderEnabled()) await ensureBuilderBrand(brand.id).catch((err) => console.error("[builder] provision failed", err));
   return brand;
@@ -78,6 +80,10 @@ export async function getOwnedBrand(ctx: Ctx, brandId: string): Promise<Brand> {
 }
 
 export type Member = { userId: string; name: string | null; email: string | null; image: string | null; role: "owner" | "member" };
+
+export function memberName({ name, email }: Pick<Member, "name" | "email">) {
+  return name?.trim() || email?.split("@")[0]?.trim() || "Member";
+}
 
 /** Everyone on the brand, owner first, then by join date. */
 export async function listMembers(brandId: string): Promise<Member[]> {

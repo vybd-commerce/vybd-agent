@@ -1,11 +1,12 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { db, schema, sql } from "@/db";
 import { createBrand } from "@/lib/services/brands";
 import { getBrandBrief, updateBrandBrief } from "@/lib/services/brief";
-import type { Ctx } from "@/lib/services/context";
-import { createSharePage, getFeedback, getPublicPage, submitFeedback } from "@/lib/services/feedback";
+import { RateLimitError, type Ctx } from "@/lib/services/context";
+import { createSharePage, FEEDBACK_RATE_LIMIT, getFeedback, getPublicPage, submitFeedback } from "@/lib/services/feedback";
 import { approveJob, cancelJob, deliverJob, getJob, markJobPaid, quoteJob } from "@/lib/services/jobs";
 import { runTool } from "@/lib/tools";
+import { BRAND_SCOPES } from "@/lib/scopes";
 
 let ctx: Ctx;
 let other: Ctx;
@@ -109,18 +110,74 @@ describe("share page", () => {
     expect(fb.counts).toEqual({ yes: 1, maybe: 0, no: 1 });
     expect(fb.priceAnswers).toEqual(["$5"]);
   });
+
+  it("rate limits feedback submissions per IP and per brand without penalizing invalid or team submissions", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+    try {
+      const brandA = await createBrand(ctx, { name: "RateLimitedBrandA" });
+      await createSharePage(ctx, brandA.id);
+      const brandB = await createBrand(ctx, { name: "RateLimitedBrandB" });
+      await createSharePage(ctx, brandB.id);
+
+      const testIp = "198.51.100.42";
+
+      // Validation errors should not consume rate-limit quota
+      for (let i = 0; i < 3; i++) {
+        await expect(submitFeedback(brandA.slug, { wouldBuy: "invalid" as "yes" }, { ip: testIp })).rejects.toThrow();
+      }
+
+      // Submit up to full limit (10)
+      for (let i = 0; i < FEEDBACK_RATE_LIMIT; i++) {
+        await submitFeedback(brandA.slug, { wouldBuy: "yes" }, { ip: testIp });
+      }
+
+      // 11th should fail with RateLimitError carrying retryAfter
+      let err: unknown;
+      try {
+        await submitFeedback(brandA.slug, { wouldBuy: "yes" }, { ip: testIp });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(RateLimitError);
+      expect((err as RateLimitError).status).toBe(429);
+      expect((err as RateLimitError).retryAfter).toBe(3600);
+
+      // Brand team members are not rate-limited even from the same IP
+      await expect(submitFeedback(brandA.slug, { wouldBuy: "yes" }, { ip: testIp, userId: ctx.userId })).resolves.not.toThrow();
+
+      // Different IP on brand A should still succeed
+      await expect(submitFeedback(brandA.slug, { wouldBuy: "yes" }, { ip: "198.51.100.43" })).resolves.not.toThrow();
+
+      // Same IP on brand B should still succeed
+      await expect(submitFeedback(brandB.slug, { wouldBuy: "yes" }, { ip: testIp })).resolves.not.toThrow();
+
+      // IP-less anonymous requests do not share a single blocking bucket
+      for (let i = 0; i < FEEDBACK_RATE_LIMIT + 1; i++) {
+        await submitFeedback(brandA.slug, { wouldBuy: "yes" });
+      }
+
+      // IP-less signed-in non-team users fall back to a per-userId bucket
+      for (let i = 0; i < FEEDBACK_RATE_LIMIT; i++) {
+        await submitFeedback(brandB.slug, { wouldBuy: "yes" }, { userId: other.userId });
+      }
+      await expect(submitFeedback(brandB.slug, { wouldBuy: "yes" }, { userId: other.userId })).rejects.toBeInstanceOf(RateLimitError);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("tool table", () => {
   it("validates input before touching data", async () => {
-    const res = await runTool("update_brand_brief", { brandId: "nope", fields: {} }, { ctx, surface: "mcp" });
+    const res = await runTool("update_brand_brief", { brandId: "nope", fields: {} }, { ctx, surface: "mcp", scopes: BRAND_SCOPES });
     expect(res.ok).toBe(false);
   });
 
   it("writes MCP edits with source mcp", async () => {
-    const created = await runTool("create_brand", { name: "Via MCP" }, { ctx, surface: "mcp" });
+    const created = await runTool("create_brand", { name: "Via MCP" }, { ctx, surface: "mcp", scopes: BRAND_SCOPES });
     const brandId = (created as { result: { id: string } }).result.id;
-    await runTool("update_brand_brief", { brandId, fields: { oneLiner: "x" } }, { ctx, surface: "mcp" });
+    await runTool("update_brand_brief", { brandId, fields: { oneLiner: "x" } }, { ctx, surface: "mcp", scopes: BRAND_SCOPES });
     const row = await db.query.briefVersions.findFirst({ where: (t, { and, eq }) => and(eq(t.brandId, brandId), eq(t.version, 1)) });
     expect(row?.source).toBe("mcp");
   });

@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
+import { ALL_SCOPES, formatScopes, narrowScopes, parseStoredScopes } from "@/lib/scopes";
 import { appUrl } from "@/lib/stripe";
 
 // Minimal OAuth 2.1 authorization server for MCP clients: dynamic client registration,
@@ -28,7 +29,7 @@ export function authServerMetadata() {
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
-    scopes_supported: ["vybd"],
+    scopes_supported: ALL_SCOPES,
   };
 }
 
@@ -36,7 +37,7 @@ export function protectedResourceMetadata() {
   return {
     resource: mcpResourceUrl(),
     authorization_servers: [appUrl()],
-    scopes_supported: ["vybd"],
+    scopes_supported: ALL_SCOPES,
     bearer_methods_supported: ["header"],
     resource_name: "Vybd",
   };
@@ -138,7 +139,12 @@ export async function createAuthCode(input: {
   return code;
 }
 
-async function issueTokens(clientId: string, userId: string, scope: string | null) {
+async function issueTokens(clientId: string, userId: string, storedScope: string | null) {
+  // Normalise on every issue so tokens from before scopes existed come back with the brand scopes spelled out.
+  const scopes = parseStoredScopes(storedScope);
+  // Never issue an empty grant: a blank stored scope reads back as a legacy token with all brand scopes.
+  if (!scopes.length) return { error: "invalid_scope", error_description: "No known permissions were granted" } as const;
+  const scope = formatScopes(scopes);
   const access = token("vat");
   const refresh = token("vrt");
   await db.insert(schema.oauthTokens).values({
@@ -149,14 +155,17 @@ async function issueTokens(clientId: string, userId: string, scope: string | nul
     scope,
     expiresAt: new Date(Date.now() + ACCESS_TTL_S * 1000),
   });
-  return { access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL_S, refresh_token: refresh, scope: scope ?? "vybd" };
+  return { access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL_S, refresh_token: refresh, scope };
 }
 
 type TokenError = { error: string; error_description?: string };
 
-function checkClientSecret(client: { secretHash: string | null }, secret: string | null): boolean {
+export function checkClientSecret(client: { secretHash: string | null }, secret: string | null): boolean {
   if (!client.secretHash) return true;
-  return Boolean(secret) && sha256(secret!) === client.secretHash;
+  if (!secret) return false;
+  const a = Buffer.from(sha256(secret));
+  const b = Buffer.from(client.secretHash);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 export async function exchangeToken(params: URLSearchParams, basicAuth: { id: string; secret: string } | null): Promise<TokenError | Awaited<ReturnType<typeof issueTokens>>> {
@@ -181,21 +190,37 @@ export async function exchangeToken(params: URLSearchParams, basicAuth: { id: st
   if (grant === "refresh_token") {
     const refresh = params.get("refresh_token");
     if (!refresh) return { error: "invalid_request" };
+    // Validate everything before rotating, so a wrong client, an expired token or a bad scope request
+    // never burns the legitimate client's refresh token.
+    const current = await db.query.oauthTokens.findFirst({
+      where: and(eq(schema.oauthTokens.refreshTokenHash, sha256(refresh)), isNull(schema.oauthTokens.revokedAt)),
+    });
+    if (!current || current.clientId !== clientId || current.createdAt.getTime() + REFRESH_TTL_S * 1000 < Date.now()) {
+      return { error: "invalid_grant" };
+    }
+    // A refresh may narrow the grant (RFC 6749 §6) but never widen it. An omitted or blank scope keeps the grant.
+    const requested = params.get("scope")?.trim();
+    let scope = current.scope;
+    if (requested) {
+      const narrowed = narrowScopes(requested, parseStoredScopes(current.scope));
+      if (!narrowed) return { error: "invalid_scope", error_description: "A refresh can only ask for scopes already granted" };
+      scope = formatScopes(narrowed);
+    }
+    if (!parseStoredScopes(scope).length) return { error: "invalid_scope", error_description: "No known permissions were granted" };
+    // Rotate the row we checked, only if it's still live: a concurrent refresh with the same token loses here.
     const [row] = await db
       .update(schema.oauthTokens)
       .set({ revokedAt: new Date(), refreshTokenHash: null })
-      .where(and(eq(schema.oauthTokens.refreshTokenHash, sha256(refresh)), isNull(schema.oauthTokens.revokedAt)))
+      .where(and(eq(schema.oauthTokens.id, current.id), isNull(schema.oauthTokens.revokedAt)))
       .returning();
-    if (!row || row.clientId !== clientId || row.createdAt.getTime() + REFRESH_TTL_S * 1000 < Date.now()) {
-      return { error: "invalid_grant" };
-    }
-    return issueTokens(clientId, row.userId, row.scope);
+    if (!row) return { error: "invalid_grant" };
+    return issueTokens(clientId, row.userId, scope);
   }
 
   return { error: "unsupported_grant_type" };
 }
 
-/** Bearer token → user id, or null if missing, unknown, expired or revoked. */
+/** Bearer token → user id, client and granted scopes, or null if missing, unknown, expired or revoked. */
 export async function verifyAccessToken(bearer: string | null) {
   const m = bearer?.match(/^Bearer\s+(.+)$/i);
   if (!m) return null;
@@ -206,7 +231,7 @@ export async function verifyAccessToken(bearer: string | null) {
       gt(schema.oauthTokens.expiresAt, new Date()),
     ),
   });
-  return row ? { userId: row.userId, clientId: row.clientId } : null;
+  return row ? { userId: row.userId, clientId: row.clientId, scopes: parseStoredScopes(row.scope) } : null;
 }
 
 /** Sweep expired OAuth rows and old rate-limit windows. Safe to run any time; the worker runs it daily. */
