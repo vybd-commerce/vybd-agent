@@ -5,7 +5,8 @@ import { JOB_TYPE_KEYS, jobType } from "@/lib/jobs/registry";
 import { createBrand, listBrands } from "@/lib/services/brands";
 import { getBrandBrief, updateBrandBrief, type BriefSource } from "@/lib/services/brief";
 import type { Ctx } from "@/lib/services/context";
-import { createSharePage, getFeedback } from "@/lib/services/feedback";
+import type { ResearchTaskContext } from "@/lib/jobs/types";
+import { createSharePage, getBrandFeedbackForResearchUnchecked, getFeedback } from "@/lib/services/feedback";
 import { getOrCreateInvite } from "@/lib/services/invites";
 import { approveJob, getJob, listJobs, quoteJob, submitHostResult, type JobView } from "@/lib/services/jobs";
 import { addLaneTask, claimLane, listLanes, releaseLane, setLaneTaskDone } from "@/lib/services/lanes";
@@ -58,10 +59,19 @@ function sourceFor(surface: ToolSurface): BriefSource {
 const canRunHostJobs = ({ surface, scopes }: Pick<ToolContext, "surface" | "scopes">) =>
   surface === "mcp" && Boolean(scopes?.includes("brand:write"));
 
+async function taskContextFor(job: JobView, tc: Pick<ToolContext, "surface" | "scopes">): Promise<ResearchTaskContext | undefined> {
+  if (!canRunHostJobs(tc) || !job.awaitingHost || !jobType(job.type).researchTask) return undefined;
+  return { feedback: await getBrandFeedbackForResearchUnchecked(job.brandId) };
+}
+
 /** Strip internals the model doesn't need (events can be long). Hands over a research task only to a caller that can submit it. */
-function summarizeJob(job: JobView, tc: Pick<ToolContext, "surface" | "scopes"> = { surface: "web" }) {
+function summarizeJob(
+  job: JobView,
+  tc: Pick<ToolContext, "surface" | "scopes"> = { surface: "web" },
+  taskContext?: ResearchTaskContext,
+) {
   const def = jobType(job.type);
-  const task = canRunHostJobs(tc) && job.awaitingHost && def.researchTask ? def.researchTask(job.spec as never) : null;
+  const task = canRunHostJobs(tc) && job.awaitingHost && def.researchTask ? def.researchTask(job.spec as never, taskContext) : null;
   return {
     id: job.id,
     brandId: job.brandId,
@@ -148,7 +158,7 @@ export const TOOLS = [
     name: "quote_job",
     scope: "brand:write",
     writes: true,
-    description: `Quote a unit of work for the brand. Creates a quoted job with price, ETA and who fulfils it; nothing is charged until the founder approves. Types: market_snapshot (${jobType("market_snapshot").deliverable}), find_suppliers (${jobType("find_suppliers").deliverable}), brand_research (${jobType("brand_research").deliverable}). Fill the spec from the brief; anything omitted is drafted from the brief.`,
+    description: `Quote a unit of work for the brand. Creates a quoted job with price, ETA and who fulfils it; nothing is charged until the founder approves. Types: market_snapshot (${jobType("market_snapshot").deliverable}), customer_research (${jobType("customer_research").deliverable}), find_suppliers (${jobType("find_suppliers").deliverable}), brand_research (${jobType("brand_research").deliverable}). Fill the spec from the brief; anything omitted is drafted from the brief.`,
     input: z.object({
       brandId,
       type: jobTypeEnum,
@@ -156,7 +166,7 @@ export const TOOLS = [
         .record(z.string(), z.unknown())
         .optional()
         .describe(
-          "market_snapshot: {market, notes}. find_suppliers: {products[], materials, moq, targetUnitCost, regions[], mustHaves[], notes}. brand_research: {}.",
+          "market_snapshot: {market, notes}. customer_research: {market, notes}. find_suppliers: {products[], materials, moq, targetUnitCost, regions[], mustHaves[], notes}. brand_research: {}.",
         ),
     }),
     brandScoped: true,
@@ -171,7 +181,7 @@ export const TOOLS = [
     input: z.object({ jobId: z.string().uuid() }),
     handler: async (args, tc) => {
       const { job, checkoutUrl } = await approveJob(tc.ctx, args.jobId);
-      return { ...summarizeJob(job, tc), checkoutUrl };
+      return { ...summarizeJob(job, tc, await taskContextFor(job, tc)), checkoutUrl };
     },
   }),
   tool({
@@ -179,7 +189,10 @@ export const TOOLS = [
     scope: "brand:read",
     description: "Get a job's status, progress steps, recent messages and result.",
     input: z.object({ jobId: z.string().uuid() }),
-    handler: async (args, tc) => summarizeJob(await getJob(tc.ctx, args.jobId), tc),
+    handler: async (args, tc) => {
+      const job = await getJob(tc.ctx, args.jobId);
+      return summarizeJob(job, tc, await taskContextFor(job, tc));
+    },
   }),
   tool({
     name: "submit_job_result",

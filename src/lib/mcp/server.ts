@@ -43,7 +43,7 @@ export function mcpPreamble(scopes: readonly Scope[]) {
   parts.push(`The founder can open any brand in the Vybd web app at ${web} to see the brief, jobs and team; mention it when it helps.`);
   parts.push(
     write
-      ? "End every reply with one suggested next step the founder can say yes to. Once the brief is usable, offer: a market snapshot, a feedback page (create_share_page), finding suppliers, or inviting a friend to build it together (invite_member)."
+      ? "End every reply with one suggested next step the founder can say yes to. Once the brief is usable, offer: a market snapshot, customer research, a feedback page (create_share_page), finding suppliers, or inviting a friend to build it together (invite_member)."
       : "End every reply with one suggested next step the founder can say yes to.",
   );
   return parts.join("\n\n");
@@ -235,6 +235,28 @@ Give me a short status of ${brand ? `my brand "${brand}"` : "my most recent bran
             text: `${preamble}
 
 Run a market snapshot for ${brand ? `my brand "${brand}"` : "my most recent brand"}. Steps: list_brands, get_brand_brief (if it isn't usable yet, ask me the missing questions first), quote_job with type market_snapshot, then approve_job (I approve). If the job returns researchTask, do that research yourself with web search and call submit_job_result. If it's rejected, fix and resubmit. Finish with the open lane in one sentence and the web link.`,
+          },
+        },
+      ],
+    }),
+  );
+
+  if (has("brand:read", "brand:write", "jobs:approve")) server.registerPrompt(
+    "run_customer_research",
+    {
+      title: "Run customer research",
+      description: "Research 2–4 customer segments, pains in customers' words with sources, alternatives today, and willingness to pay.",
+      argsSchema: { brand: z.string().optional().describe("Brand name; defaults to the most recent") },
+    },
+    ({ brand }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `${preamble}
+
+Run customer research for ${brand ? `my brand "${brand}"` : "my most recent brand"}. Steps: list_brands, get_brand_brief (if it isn't usable yet, ask me the missing questions first), quote_job with type customer_research, then approve_job (I approve). If the job returns researchTask, use any share-page feedback included in it plus your own web search and call submit_job_result. If it's rejected, fix and resubmit. Finish with the top customer segments, willingness-to-pay range, and the web link.`,
           },
         },
       ],

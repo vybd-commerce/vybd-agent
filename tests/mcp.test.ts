@@ -259,7 +259,7 @@ describe("MCP server", () => {
     const tools = (await client.listTools()).tools.map((t) => t.name);
     expect(tools).toContain("submit_job_result");
     const prompts = (await client.listPrompts()).prompts.map((p) => p.name);
-    expect(prompts).toEqual(expect.arrayContaining(["start_brand_interview", "brand_status", "run_market_snapshot"]));
+    expect(prompts).toEqual(expect.arrayContaining(["start_brand_interview", "brand_status", "run_market_snapshot", "run_customer_research"]));
   });
 
   it("leads tool output with a readable line", async () => {
