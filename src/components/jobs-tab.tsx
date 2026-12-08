@@ -24,7 +24,8 @@ export function SpecView({ spec }: { spec: Record<string, unknown> }) {
       {entries.map(([k, v]) => (
         <div key={k}>
           <dt className="text-[12px] text-ink-3">{humanize(k)}</dt>
-          <dd>{Array.isArray(v) ? v.join(", ") : String(v)}</dd>
+          {/* One item per line, as the spec editor takes them: product lines are long and carry their own commas. */}
+          <dd className="whitespace-pre-line">{Array.isArray(v) ? v.join("\n") : String(v)}</dd>
         </div>
       ))}
     </dl>

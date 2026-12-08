@@ -28,7 +28,7 @@ export function mcpPreamble(scopes: readonly Scope[]) {
     );
   } else if (read) {
     parts.push(
-      `This connection is read-only: it can read brands, briefs, jobs and lanes but can't change anything. Start by calling list_brands. When the founder wants to create or change something, send them to ${web}.`,
+      `This connection is read-only: it can read brands, briefs, products, jobs and lanes but can't change anything. Start by calling list_brands. When the founder wants to create or change something, send them to ${web}.`,
     );
   } else {
     parts.push(`This connection can't read brands, briefs or jobs; only use the tools you've been given. Send the founder to ${appUrl()} for the rest.`);
@@ -132,6 +132,11 @@ export function activityLine(tool: string, args: unknown, result: unknown): { br
       return { brandId: String(r.brandId), summary: `Claimed the ${r.title} lane` };
     case "release_lane":
       return { brandId: String(r.brandId), summary: `Released the ${r.title} lane` };
+    case "upsert_product":
+      if (!r.changed) return null;
+      return { brandId: String(r.brandId), summary: `${r.created ? "Added" : "Updated"} the product ${r.name}` };
+    case "remove_product":
+      return { brandId: String(r.brandId), summary: `Removed the product ${r.name}` };
     case "add_task":
     case "update_task": {
       const title = String(r.title).replace(/\s+/g, " ").trim();

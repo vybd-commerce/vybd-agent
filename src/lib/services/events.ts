@@ -6,6 +6,7 @@ export type BrandEvent =
   | { type: "message"; conversationId: string }
   | { type: "brand" }
   | { type: "lanes" }
+  | { type: "products" }
   | { type: "feedback" };
 
 // Channel names must be identifiers; uuids contain dashes.

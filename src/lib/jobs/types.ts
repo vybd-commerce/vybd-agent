@@ -1,5 +1,6 @@
 import type { z } from "zod";
 import type { BriefFields } from "@/lib/brief";
+import type { ProductView } from "@/lib/products";
 import type { ProposedEdit } from "@/lib/types";
 
 export type JobStatus =
@@ -62,7 +63,10 @@ export type JobTypeDef<Spec = Record<string, unknown>, Result = Record<string, u
   fulfillerLabel: string;
   specSchema: z.ZodType<Spec>;
   resultSchema: z.ZodType<Result>;
-  draftSpec: (brief: BriefFields) => Spec;
+  /** Spec fields drafted from the brief and the brand's saved products; the caller's fields win. */
+  draftSpec: (brief: BriefFields, products: ProductView[]) => Spec;
+  /** Runs on the merged spec, e.g. to fill in saved details for products the caller named. */
+  withProducts?: (spec: Spec, products: ProductView[]) => Spec;
   quote: (spec: Spec) => { priceCents: number; etaDays: number };
   /** Throws (InvalidStateError) when the brand can't take this job yet. Runs before quoting. */
   precheck?: (brandId: string) => Promise<void>;

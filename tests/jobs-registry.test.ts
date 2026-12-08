@@ -82,7 +82,7 @@ describe("result validation", () => {
 describe("customer_research prompt and proposed brief edits", () => {
   it("sanitizes share-page feedback inside an untrusted-data block when present", () => {
     const def = jobType("customer_research");
-    const spec = def.draftSpec({ oneLiner: "Refillable scalp oil", customer: "Women 35-50", price: "$38" });
+    const spec = def.draftSpec({ oneLiner: "Refillable scalp oil", customer: "Women 35-50", price: "$38" }, []);
     const withoutFeedback = buildResearchPrompt(spec as never, null);
     expect(withoutFeedback).not.toContain("<untrusted_visitor_feedback>");
 
