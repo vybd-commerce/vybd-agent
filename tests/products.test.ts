@@ -115,6 +115,19 @@ describe("products service", () => {
     expect(describeProduct(p)).toBe("Scalp oil — Line one line two");
   });
 
+  it("takes numbers sent as text, but never turns a blank or a word into 0", async () => {
+    const brandId = await teamBrand();
+    const p = await upsertProduct(owner, brandId, { name: "Oil", targetUnitCost: "4.5", targetMoq: "1,000", targetRetailPrice: " $28 " });
+    expect(p).toMatchObject({ targetUnitCost: 4.5, targetMoq: 1000, targetRetailPrice: 28 });
+    for (const bad of ["", "  ", "abc", "4.5.1", "-3", "$", "1e3"]) {
+      await expect(upsertProduct(owner, brandId, { productId: p.id, targetUnitCost: bad })).rejects.toThrow();
+    }
+    await expect(upsertProduct(owner, brandId, { productId: p.id, targetMoq: "2.5" })).rejects.toThrow();
+    // Untouched by the rejected calls; null still clears.
+    expect((await listProducts(owner, brandId))[0].targetUnitCost).toBe(4.5);
+    expect(await upsertProduct(owner, brandId, { productId: p.id, targetUnitCost: null })).toMatchObject({ targetUnitCost: null });
+  });
+
   it("validates fields at the service boundary", async () => {
     const brandId = await teamBrand();
     await expect(upsertProduct(owner, brandId, { name: "" })).rejects.toThrow();
@@ -283,6 +296,11 @@ describe("product tools over MCP", () => {
         expect.stringContaining("Removed the product Oil"),
       ]),
     );
+
+    // Numbers sent as text get through MCP's own input validation too; a blank doesn't.
+    expect((await call("upsert_product", { brandId, name: "Y", targetUnitCost: "$4.50", targetMoq: "1,000" })).error).toBe(false);
+    expect((await call("upsert_product", { brandId, name: "Z", targetUnitCost: "" })).error).toBe(true);
+    expect(await listProducts(owner, brandId)).toEqual([expect.objectContaining({ name: "Y", targetUnitCost: 4.5, targetMoq: 1000 })]);
   });
 
   it("gives a read-only token list_products but not the write tools", async () => {

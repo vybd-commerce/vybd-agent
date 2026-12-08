@@ -1,6 +1,6 @@
 import { and, asc, eq, ne, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
-import { MAX_PRODUCTS, productPatchSchema, toCents, type ProductPatch, type ProductView } from "@/lib/products";
+import { MAX_PRODUCTS, productPatchSchema, toCents, type ProductInput, type ProductPatch, type ProductView } from "@/lib/products";
 import { type Ctx, InvalidStateError, NotFoundError } from "./context";
 import { getBrand, getMemberBrand } from "./brands";
 import { emitBrandEvent } from "./events";
@@ -73,7 +73,7 @@ export async function listProductsForBrand(brandId: string): Promise<ProductView
 export async function upsertProduct(
   ctx: Ctx,
   brandId: string,
-  input: ProductPatch & { productId?: string },
+  input: ProductInput & { productId?: string },
 ): Promise<ProductView & { created: boolean; changed: boolean }> {
   const brand = await getMemberBrand(ctx, brandId);
   const { productId, ...fields } = input;
