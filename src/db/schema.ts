@@ -10,7 +10,9 @@ import {
   primaryKey,
   uniqueIndex,
   index,
+  check,
 } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 import type { AdapterAccountType } from "next-auth/adapters";
 import type { BriefFields } from "@/lib/brief";
 import type { MessageAttachments } from "@/lib/types";
@@ -200,6 +202,36 @@ export const laneTasks = pgTable(
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [index("lane_tasks_lane_idx").on(t.laneId, t.position)],
+);
+
+// What the brand sells, one row per product. Supply work (find_suppliers specs) starts from these.
+// Money is in USD cents; null means "not set yet".
+export const products = pgTable(
+  "products",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    brandId: uuid("brand_id")
+      .notNull()
+      .references(() => brands.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    materials: text("materials").notNull().default(""),
+    dimensions: text("dimensions").notNull().default(""),
+    weight: text("weight").notNull().default(""),
+    targetUnitCostCents: integer("target_unit_cost_cents"),
+    targetMoq: integer("target_moq"),
+    targetRetailPriceCents: integer("target_retail_price_cents"),
+    referenceLinks: text("reference_links").array().notNull().default([]),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    // One product per name in a brand, case-insensitive, so upserting by name can't create duplicates.
+    uniqueIndex("products_brand_name_idx").on(t.brandId, sql`lower(${t.name})`),
+    check("products_unit_cost_check", sql`${t.targetUnitCostCents} >= 0`),
+    check("products_moq_check", sql`${t.targetMoq} > 0`),
+    check("products_retail_price_check", sql`${t.targetRetailPriceCents} >= 0`),
+  ],
 );
 
 export const briefVersions = pgTable(

@@ -10,6 +10,8 @@ import { createSharePage, getBrandFeedbackForResearchUnchecked, getFeedback } fr
 import { getOrCreateInvite } from "@/lib/services/invites";
 import { approveJob, getJob, listJobs, quoteJob, submitHostResult, type JobView } from "@/lib/services/jobs";
 import { addLaneTask, claimLane, listLanes, releaseLane, setLaneTaskDone } from "@/lib/services/lanes";
+import { listProducts, removeProduct, upsertProduct } from "@/lib/services/products";
+import { describeProduct, MAX_PRODUCTS, productFieldsSchema } from "@/lib/products";
 import { type Scope, SCOPES } from "@/lib/scopes";
 
 /**
@@ -166,7 +168,7 @@ export const TOOLS = [
         .record(z.string(), z.unknown())
         .optional()
         .describe(
-          "market_snapshot: {market, notes}. customer_research: {market, notes}. find_suppliers: {products[], materials, moq, targetUnitCost, regions[], mustHaves[], notes}. brand_research: {}.",
+          "market_snapshot: {market, notes}. customer_research: {market, notes}. find_suppliers: {products[], materials, moq, targetUnitCost, regions[], mustHaves[], notes}; omit products to source every product from list_products, or name some of them and their saved details are filled in. brand_research: {}.",
         ),
     }),
     brandScoped: true,
@@ -309,6 +311,42 @@ export const TOOLS = [
     brandScoped: true,
     handler: async ({ brandId, taskId, done }, { ctx }) => setLaneTaskDone(ctx, taskId, done, brandId),
     headline: (task) => `Marked “${oneLine(task.title)}” ${task.done ? "complete" : "incomplete"}.`,
+  }),
+  tool({
+    name: "list_products",
+    scope: "brand:read",
+    description:
+      "List the products the brand plans to sell: materials, size, target unit cost, MOQ, retail price and reference links. Call this to get product IDs before changing one.",
+    input: z.object({ brandId }),
+    brandScoped: true,
+    handler: async ({ brandId }, { ctx }) => listProducts(ctx, brandId),
+    headline: (products) =>
+      products.length
+        ? `${products.length} ${products.length === 1 ? "product" : "products"}: ${products.map((p) => p.name).join(", ")}.`
+        : "No products yet.",
+  }),
+  tool({
+    name: "upsert_product",
+    scope: "brand:write",
+    writes: true,
+    description: `Save a product as soon as the founder describes one. With productId, changes that product. Without it, name picks the product (case-insensitive): an existing one is updated, otherwise a new one is created. Only include fields that changed; "" clears text, null clears a number. Money is in USD. A brand can have up to ${MAX_PRODUCTS} products. find_suppliers quotes use these.`,
+    input: productFieldsSchema.partial().extend({
+      brandId,
+      productId: z.string().uuid().optional().describe("The product's id from list_products. Omit to match or create by name."),
+    }),
+    brandScoped: true,
+    handler: async ({ brandId, ...input }, { ctx }) => upsertProduct(ctx, brandId, input),
+    headline: (p) => `${p.created ? "Added" : "Saved"} ${describeProduct(p)}`,
+  }),
+  tool({
+    name: "remove_product",
+    scope: "brand:write",
+    writes: true,
+    description: "Delete a product from the brand. Only on the founder's clear instruction; it can't be undone.",
+    input: z.object({ brandId, productId: z.string().uuid().describe("The product's id from list_products.") }),
+    brandScoped: true,
+    handler: async ({ brandId, productId }, { ctx }) => removeProduct(ctx, brandId, productId),
+    headline: (p) => `Removed ${oneLine(p.name)}.`,
   }),
   tool({
     name: "get_feedback",

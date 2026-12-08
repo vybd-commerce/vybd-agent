@@ -14,6 +14,7 @@ import { wakeWorker } from "@/lib/worker-wake";
 import { hostResearch } from "@/lib/anthropic";
 import { ensureBuilderBrand, pullBrief } from "./builder-sync";
 import { latestBrief, updateBrandBrief } from "./brief";
+import { listProductsForBrand } from "./products";
 import { postToBrand, updateMessageAttachments } from "./conversations";
 import { emitBrandEvent, emitOpsEvent } from "./events";
 
@@ -114,9 +115,10 @@ export async function quoteJob(ctx: Ctx, brandId: string, type: string, specInpu
   await getMemberBrand(ctx, brandId);
   const def = jobType(type);
   await def.precheck?.(brandId);
-  const brief = await latestBrief(brandId);
-  const drafted = def.draftSpec(brief.fields) as Record<string, unknown>;
-  const spec = def.specSchema.parse({ ...drafted, ...stripEmpty(specInput) }) as Record<string, unknown>;
+  const [brief, products] = await Promise.all([latestBrief(brandId), listProductsForBrand(brandId)]);
+  const drafted = def.draftSpec(brief.fields, products) as Record<string, unknown>;
+  const merged = def.specSchema.parse({ ...drafted, ...stripEmpty(specInput) });
+  const spec = (def.withProducts ? def.withProducts(merged, products) : merged) as Record<string, unknown>;
   const { priceCents, etaDays } = def.quote(spec);
   const [job] = await db
     .insert(schema.jobs)

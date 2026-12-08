@@ -10,6 +10,8 @@ import { appendMessage, listMessages, type Message } from "@/lib/services/conver
 import { getFeedback } from "@/lib/services/feedback";
 import { listJobs, type JobView } from "@/lib/services/jobs";
 import { listLanes, STALLED_DAYS } from "@/lib/services/lanes";
+import { listProducts } from "@/lib/services/products";
+import { describeProduct } from "@/lib/products";
 import { scoreFrom } from "@/lib/services/score";
 import { GATE_RESPONSES, GATE_YES, UNLOCK_SCORE } from "@/lib/score";
 import { jsonSchemaFor, runTool, TOOLS, toolsFor } from "@/lib/tools";
@@ -102,11 +104,12 @@ export function mentionsGap(reply: string, gap: Pick<Gap, "lane" | "task">) {
  * Returns the block and the gaps this turn asks the agent to flag.
  */
 async function brandState(ctx: Ctx, brandId: string, members: Member[], raised: Set<string>) {
-  const [brief, jobs, feedback, lanes] = await Promise.all([
+  const [brief, jobs, feedback, lanes, products] = await Promise.all([
     getBrandBrief(ctx, brandId),
     listJobs(ctx, brandId),
     getFeedback(ctx, brandId),
     listLanes(ctx, brandId),
+    listProducts(ctx, brandId),
   ]);
   const me = members.find((m) => m.userId === ctx.userId);
   const team =
@@ -127,6 +130,9 @@ async function brandState(ctx: Ctx, brandId: string, members: Member[], raised: 
         .map((q) => `${q.title} ${q.detail}`)
         .join("; ")}.`;
   const fields = BRIEF_FIELDS.map((k) => `${k}: ${formatValue(brief.fields[k]) || "(empty)"}`).join("\n");
+  const productLines = products.length
+    ? products.map((p) => `- ${describeProduct(p)} [${p.id}]`).join("\n")
+    : "(none saved yet)";
   const jobLines = jobs.length
     ? jobs.map((j) => `- ${j.title} [${j.id}] ${j.status}${j.priceCents ? ` $${j.priceCents / 100}` : ""}`).join("\n")
     : "(none)";
@@ -172,6 +178,9 @@ async function brandState(ctx: Ctx, brandId: string, members: Member[], raised: 
   const text = `<brand_state>
 Brand: ${brief.name} (stage: ${brief.stage}, brief v${brief.version}, usable: ${brief.usable ? "yes" : "no"})
 ${fields}
+
+Products:
+${productLines}
 
 Jobs:
 ${jobLines}

@@ -1,9 +1,13 @@
 import { z } from "zod";
+import { describeProduct, formatMoq, formatUsd } from "@/lib/products";
 import { PRICES } from "./prices";
 import type { JobTypeDef } from "./types";
 
 export const suppliersSpecSchema = z.object({
-  products: z.array(z.string()).min(1).describe("Products to source, e.g. ['Hair oil 50ml', 'Scalp serum 30ml']."),
+  products: z
+    .array(z.string())
+    .min(1)
+    .describe("Products to source, one line each with their saved details, e.g. ['Hair oil 50ml — materials: rosemary oil; MOQ 500 units']."),
   materials: z.string().default("").describe("Formulation or materials requirements."),
   moq: z.string().default("").describe("Max minimum order quantity the founder can handle, e.g. '500 units'."),
   targetUnitCost: z.string().default("").describe("Target landed cost per unit, e.g. '$6'."),
@@ -42,14 +46,26 @@ export const findSuppliers: JobTypeDef<SuppliersSpec, SuppliersResult> = {
   fulfillerLabel: "Vybd sourcing operator",
   specSchema: suppliersSpecSchema as z.ZodType<SuppliersSpec>,
   resultSchema: suppliersResultSchema as z.ZodType<SuppliersResult>,
-  draftSpec: (brief) =>
-    suppliersSpecSchema.parse({
-      products: [brief.oneLiner || "Core product"],
+  draftSpec: (brief, products) => {
+    // Spec-wide targets only come from a product when there is exactly one; with several they differ per line.
+    const only = products.length === 1 ? products[0] : undefined;
+    return suppliersSpecSchema.parse({
+      products: products.length ? products.map(describeProduct) : [brief.oneLiner || "Core product"],
+      materials: only?.materials ?? "",
+      moq: only?.targetMoq != null ? formatMoq(only.targetMoq) : "",
+      targetUnitCost: only?.targetUnitCost != null ? formatUsd(only.targetUnitCost) : "",
       regions: ["US", "China"],
       mustHaves: ["Private label", "US-ready labels"],
-      targetUnitCost: "",
       notes: brief.positioning ? `Positioning: ${brief.positioning}` : "",
+    });
+  },
+  withProducts: (spec, products) => ({
+    ...spec,
+    products: spec.products.map((line) => {
+      const saved = products.find((p) => p.name.toLowerCase() === line.trim().toLowerCase());
+      return saved ? describeProduct(saved) : line;
     }),
+  }),
   quote: () => PRICES.find_suppliers,
   steps: [
     { key: "spec", label: "Spec drafted" },

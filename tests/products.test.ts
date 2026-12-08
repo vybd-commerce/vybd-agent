@@ -1,0 +1,271 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { eq } from "drizzle-orm";
+import { db, schema, sql } from "@/db";
+import { createMcpServer } from "@/lib/mcp/server";
+import { describeProduct, MAX_PRODUCTS } from "@/lib/products";
+import { ALL_SCOPES, type Scope } from "@/lib/scopes";
+import { createBrand } from "@/lib/services/brands";
+import type { Ctx } from "@/lib/services/context";
+import { latestConversation } from "@/lib/services/conversations";
+import { acceptInvite, getOrCreateInvite } from "@/lib/services/invites";
+import { quoteJob } from "@/lib/services/jobs";
+import { listProducts, removeProduct, upsertProduct } from "@/lib/services/products";
+import { runTool } from "@/lib/tools";
+
+let owner: Ctx;
+let member: Ctx;
+let stranger: Ctx;
+let operator: Ctx;
+const clients: Client[] = [];
+
+beforeAll(async () => {
+  const users = await db
+    .insert(schema.users)
+    .values(["owner", "member", "stranger", "operator"].map((n) => ({ email: `products-${n}-${randomUUID()}@test.dev`, name: n })))
+    .returning();
+  [owner, member, stranger] = users.slice(0, 3).map((u) => ({ userId: u.id, role: "user" as const }));
+  operator = { userId: users[3].id, role: "operator" };
+});
+
+afterAll(async () => {
+  await Promise.all(clients.map((c) => c.close()));
+  await sql.end();
+});
+
+/** A brand with the owner and one member on the team. */
+async function teamBrand(name = "Products brand") {
+  const brand = await createBrand(owner, { name });
+  await acceptInvite(member, (await getOrCreateInvite(owner, brand.id)).token);
+  return brand.id;
+}
+
+const oil = {
+  name: "Scalp oil 50ml",
+  description: "Lightweight pre-wash oil",
+  materials: "Rosemary and jojoba oil",
+  dimensions: "50 ml amber glass",
+  weight: "120 g",
+  targetUnitCost: 4.5,
+  targetMoq: 500,
+  targetRetailPrice: 28,
+  referenceLinks: ["https://example.com/oil"],
+};
+
+describe("products service", () => {
+  it("creates a product, stores money in cents and reads it back in dollars", async () => {
+    const brandId = await teamBrand();
+    const created = await upsertProduct(owner, brandId, oil);
+    expect(created).toMatchObject({ ...oil, brandId, created: true, changed: true });
+    const [row] = await db.select().from(schema.products).where(eq(schema.products.id, created.id));
+    expect(row).toMatchObject({ targetUnitCostCents: 450, targetRetailPriceCents: 2800 });
+    expect(await listProducts(member, brandId)).toEqual([expect.objectContaining({ id: created.id, name: oil.name })]);
+  });
+
+  it("matches an existing product by name, case-insensitively, instead of duplicating it", async () => {
+    const brandId = await teamBrand();
+    const first = await upsertProduct(owner, brandId, { name: "Scalp Oil" });
+    const again = await upsertProduct(member, brandId, { name: "  scalp oil ", targetMoq: 300 });
+    // The name only picked the product; it doesn't re-case the saved one.
+    expect(again).toMatchObject({ id: first.id, name: "Scalp Oil", created: false, targetMoq: 300 });
+    expect(await listProducts(owner, brandId)).toHaveLength(1);
+  });
+
+  it("patches by id: renames, clears fields, and leaves fields it wasn't given alone", async () => {
+    const brandId = await teamBrand();
+    const { id } = await upsertProduct(owner, brandId, oil);
+    const updated = await upsertProduct(owner, brandId, { productId: id, name: "Scalp oil 100ml", targetUnitCost: null, weight: "" });
+    expect(updated).toMatchObject({ id, name: "Scalp oil 100ml", targetUnitCost: null, weight: "", materials: oil.materials, targetMoq: 500 });
+  });
+
+  it("doesn't touch the row or report a change when nothing differs", async () => {
+    const brandId = await teamBrand();
+    const created = await upsertProduct(owner, brandId, oil);
+    expect(await upsertProduct(owner, brandId, { productId: created.id })).toMatchObject({ changed: false });
+    expect(await upsertProduct(owner, brandId, oil)).toMatchObject({ changed: false, updatedAt: created.updatedAt });
+    expect(await upsertProduct(owner, brandId, { productId: created.id, name: oil.name, targetMoq: 500 })).toMatchObject({
+      changed: false,
+      updatedAt: created.updatedAt,
+    });
+  });
+
+  it("renames by id, including a change of case only", async () => {
+    const brandId = await teamBrand();
+    const { id } = await upsertProduct(owner, brandId, { name: "scalp oil" });
+    expect(await upsertProduct(owner, brandId, { productId: id, name: "Scalp Oil" })).toMatchObject({ name: "Scalp Oil", changed: true });
+  });
+
+  it("refuses a rename onto another product's name", async () => {
+    const brandId = await teamBrand();
+    await upsertProduct(owner, brandId, { name: "Oil" });
+    const serum = await upsertProduct(owner, brandId, { name: "Serum" });
+    await expect(upsertProduct(owner, brandId, { productId: serum.id, name: "OIL" })).rejects.toThrow('already named "Oil"');
+  });
+
+  it("collapses line breaks in names so one-line summaries stay one line", async () => {
+    const brandId = await teamBrand();
+    const p = await upsertProduct(owner, brandId, { name: "Scalp\noil", description: "Line one\n\nline two" });
+    expect(p.name).toBe("Scalp oil");
+    expect(describeProduct(p)).toBe("Scalp oil — Line one line two");
+  });
+
+  it("validates fields at the service boundary", async () => {
+    const brandId = await teamBrand();
+    await expect(upsertProduct(owner, brandId, { name: "" })).rejects.toThrow();
+    await expect(upsertProduct(owner, brandId, { name: "X", targetUnitCost: -1 })).rejects.toThrow();
+    await expect(upsertProduct(owner, brandId, { name: "X", targetMoq: 2.5 })).rejects.toThrow();
+    await expect(upsertProduct(owner, brandId, { name: "X", referenceLinks: ["javascript:alert(1)"] })).rejects.toThrow();
+    await expect(upsertProduct(owner, brandId, { name: "X", referenceLinks: ["ftp://example.com/x"] })).rejects.toThrow();
+    await expect(upsertProduct(owner, brandId, { description: "no name" })).rejects.toThrow("needs a name");
+    expect(await listProducts(owner, brandId)).toHaveLength(0);
+  });
+
+  it("lets team members write, operators read, and nobody else in", async () => {
+    const brandId = await teamBrand();
+    const p = await upsertProduct(member, brandId, { name: "Oil" });
+    expect(await listProducts(operator, brandId)).toHaveLength(1);
+    await expect(upsertProduct(operator, brandId, { name: "Ops" })).rejects.toThrow("Not your brand");
+    await expect(listProducts(stranger, brandId)).rejects.toThrow("Not your brand");
+    await expect(upsertProduct(stranger, brandId, { name: "Mine" })).rejects.toThrow("Not your brand");
+    await expect(removeProduct(stranger, brandId, p.id)).rejects.toThrow("Not your brand");
+    expect(await listProducts(owner, brandId)).toHaveLength(1);
+  });
+
+  it("can't reach another brand's product, even for someone on both teams", async () => {
+    const brandId = await teamBrand();
+    const otherId = await teamBrand("Other brand");
+    const theirs = await upsertProduct(owner, otherId, { name: "Theirs" });
+    await expect(upsertProduct(owner, brandId, { productId: theirs.id, name: "Hijacked" })).rejects.toThrow("Product not found");
+    await expect(removeProduct(owner, brandId, theirs.id)).rejects.toThrow("Product not found");
+    expect(await listProducts(owner, otherId)).toEqual([expect.objectContaining({ name: "Theirs" })]);
+  });
+
+  it(`caps a brand at ${MAX_PRODUCTS} products, even under concurrent creates`, async () => {
+    const brandId = await teamBrand();
+    const results = await Promise.allSettled(
+      Array.from({ length: MAX_PRODUCTS + 5 }, (_, i) => upsertProduct(owner, brandId, { name: `Product ${i}` })),
+    );
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(MAX_PRODUCTS);
+    expect(await listProducts(owner, brandId)).toHaveLength(MAX_PRODUCTS);
+    // Updating an existing product still works at the cap.
+    await expect(upsertProduct(owner, brandId, { name: "Product 0", weight: "1 kg" })).resolves.toMatchObject({ created: false });
+  });
+
+  it("doesn't duplicate a product when the same name is saved concurrently", async () => {
+    const brandId = await teamBrand();
+    await Promise.all(Array.from({ length: 5 }, () => upsertProduct(owner, brandId, { name: "Race oil" })));
+    expect(await listProducts(owner, brandId)).toHaveLength(1);
+  });
+
+  it("removes a product once", async () => {
+    const brandId = await teamBrand();
+    const p = await upsertProduct(owner, brandId, oil);
+    expect(await removeProduct(member, brandId, p.id)).toMatchObject({ id: p.id, name: oil.name });
+    expect(await listProducts(owner, brandId)).toHaveLength(0);
+    await expect(removeProduct(owner, brandId, p.id)).rejects.toThrow("Product not found");
+  });
+});
+
+describe("find_suppliers specs", () => {
+  it("falls back to the one-liner when no products are saved", async () => {
+    const brandId = await teamBrand();
+    const job = await quoteJob(owner, brandId, "find_suppliers");
+    expect(job.spec.products).toEqual(["Core product"]);
+  });
+
+  it("drafts every saved product with its details, and spec-wide targets from a single product", async () => {
+    const brandId = await teamBrand();
+    const p = await upsertProduct(owner, brandId, oil);
+    const job = await quoteJob(owner, brandId, "find_suppliers");
+    expect(job.spec).toMatchObject({
+      products: [describeProduct(p)],
+      materials: oil.materials,
+      moq: "500 units",
+      targetUnitCost: "$4.50",
+    });
+    expect(describeProduct(p)).toBe(
+      "Scalp oil 50ml — Lightweight pre-wash oil; materials: Rosemary and jojoba oil; size: 50 ml amber glass, 120 g; target unit cost $4.50; MOQ 500 units; retail $28; references: https://example.com/oil",
+    );
+  });
+
+  it("leaves spec-wide targets empty when several products differ", async () => {
+    const brandId = await teamBrand();
+    await upsertProduct(owner, brandId, oil);
+    await upsertProduct(owner, brandId, { name: "Serum", targetMoq: 1000 });
+    const job = await quoteJob(owner, brandId, "find_suppliers");
+    expect(job.spec).toMatchObject({ moq: "", targetUnitCost: "", materials: "" });
+    expect(job.spec.products).toHaveLength(2);
+  });
+
+  it("fills in saved details for products the caller names, keeps other names and the caller's own fields", async () => {
+    const brandId = await teamBrand();
+    const p = await upsertProduct(owner, brandId, oil);
+    await upsertProduct(owner, brandId, { name: "Serum" });
+    const job = await quoteJob(member, brandId, "find_suppliers", { products: ["scalp oil 50ml", "Shampoo bar"], moq: "200 units" });
+    expect(job.spec).toMatchObject({ products: [describeProduct(p), "Shampoo bar"], moq: "200 units" });
+  });
+});
+
+describe("product tools over MCP", () => {
+  async function connect(ctx: Ctx, scopes: readonly Scope[] = ALL_SCOPES) {
+    const server = createMcpServer(ctx, { clientName: "Claude Code", scopes });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "1.0.0" });
+    clients.push(client);
+    await Promise.all([server.connect(a), client.connect(b)]);
+    return client;
+  }
+
+  async function activity(brandId: string) {
+    const conv = await latestConversation(brandId, "web");
+    if (!conv) return [];
+    const rows = await db.select().from(schema.messages).where(eq(schema.messages.conversationId, conv.id));
+    return rows.filter((m) => m.attachments.mcpActivity).map((m) => m.content);
+  }
+
+  it("lists, saves and removes products, and logs only real changes to the brand thread", async () => {
+    const brandId = await teamBrand();
+    const client = await connect(member);
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await client.callTool({ name, arguments: args });
+      const blocks = res.content as { text: string }[];
+      return { error: res.isError === true, headline: blocks[0].text, json: res.isError ? null : JSON.parse(blocks.at(-1)!.text) };
+    };
+
+    expect((await call("list_products", { brandId })).headline).toBe("No products yet.");
+    const saved = await call("upsert_product", { brandId: brandId.toUpperCase(), name: "Oil", targetUnitCost: 3 });
+    expect(saved.headline).toBe("Added Oil — target unit cost $3");
+    const same = await call("upsert_product", { brandId, productId: saved.json.id });
+    expect(same.json).toMatchObject({ changed: false });
+    await call("upsert_product", { brandId, name: "oil", targetMoq: 100 });
+    expect((await call("list_products", { brandId })).headline).toBe("1 product: Oil.");
+    expect((await call("remove_product", { brandId, productId: saved.json.id })).headline).toBe("Removed Oil.");
+
+    const bad = await call("upsert_product", { brandId, name: "X", referenceLinks: ["javascript:alert(1)"] });
+    expect(bad.error).toBe(true);
+
+    const entries = await activity(brandId);
+    expect(entries).toHaveLength(3);
+    expect(entries).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("Added the product Oil"),
+        expect.stringContaining("Updated the product Oil"),
+        expect.stringContaining("Removed the product Oil"),
+      ]),
+    );
+  });
+
+  it("gives a read-only token list_products but not the write tools", async () => {
+    const client = await connect(owner, ["brand:read"]);
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    expect(names).toContain("list_products");
+    expect(names).not.toContain("upsert_product");
+    expect(names).not.toContain("remove_product");
+    const brandId = await teamBrand();
+    const res = await runTool("upsert_product", { brandId, name: "Sneaky" }, { ctx: owner, surface: "mcp", scopes: ["brand:read"] });
+    expect(res).toMatchObject({ ok: false, error: expect.stringContaining("brand:write") });
+    expect(await listProducts(owner, brandId)).toHaveLength(0);
+  });
+});

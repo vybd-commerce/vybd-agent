@@ -8,6 +8,7 @@ import { createBrand } from "@/lib/services/brands";
 import { appendMessage, ensureConversation } from "@/lib/services/conversations";
 import { acceptInvite, getOrCreateInvite } from "@/lib/services/invites";
 import { addLaneTask, claimLane, listLanes } from "@/lib/services/lanes";
+import { upsertProduct } from "@/lib/services/products";
 
 vi.mock(import("@/lib/openrouter"), async (importOriginal) => ({
   ...await importOriginal(),
@@ -247,4 +248,23 @@ it("doesn't track gaps for a solo founder", async () => {
   const state = String(complete.mock.calls[0][0].messages.at(-1)?.content);
   expect(state).toContain("Gaps: not tracked for a solo founder.");
   expect(state).not.toContain("needs an owner");
+});
+
+it("lists the brand's saved products in brand_state with their ids", async () => {
+  const [user] = await db.insert(schema.users).values({ email: `products-state-${randomUUID()}@test.dev` }).returning();
+  const ctx = { userId: user.id, role: "user" as const };
+  const brand = await createBrand(ctx, { name: "Products state" });
+  const conversation = await ensureConversation(ctx, brand.id, "web");
+  if (!conversation) throw new Error("Could not create the test conversation");
+  const complete = vi.mocked(streamCompletion);
+  const turn = async () => {
+    complete.mockReset();
+    complete.mockResolvedValueOnce({ content: "Hi.", finishReason: "stop", toolCalls: [] });
+    await runChatTurn({ ctx, brandId: brand.id, conversationId: conversation.id, text: "Hi", emit: () => {} });
+    return String(complete.mock.calls[0][0].messages.at(-1)?.content);
+  };
+
+  expect(await turn()).toContain("Products:\n(none saved yet)");
+  const oil = await upsertProduct(ctx, brand.id, { name: "Scalp oil", materials: "Jojoba", targetMoq: 500 });
+  expect(await turn()).toContain(`Products:\n- Scalp oil — materials: Jojoba; MOQ 500 units [${oil.id}]\n`);
 });
