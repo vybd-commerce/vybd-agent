@@ -9,6 +9,7 @@ import type { Ctx } from "@/lib/services/context";
 import { appendMessage, listFormerMessageAuthors, listMessages, type Message } from "@/lib/services/conversations";
 import { getFeedback } from "@/lib/services/feedback";
 import { listJobs, type JobView } from "@/lib/services/jobs";
+import { listLanes, STALLED_DAYS } from "@/lib/services/lanes";
 import { scoreFrom } from "@/lib/services/score";
 import { GATE_RESPONSES, GATE_YES, UNLOCK_SCORE } from "@/lib/score";
 import { jsonSchemaFor, runTool, TOOLS, toolsFor } from "@/lib/tools";
@@ -70,11 +71,42 @@ const OR_TOOLS: ORTool[] = TOOL_DEFS.map((t) => ({
   function: { name: t.name, description: t.description ?? "", parameters: t.input_schema },
 }));
 
-async function brandState(ctx: Ctx, brandId: string, members: Member[]) {
-  const [brief, jobs, feedback] = await Promise.all([
+type Gap = { id: string; text: string; lane: string; task?: string };
+
+const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Says a lane has no owner. "You own Positioning" or "a Product lane decision" must not match.
+const UNOWNED =
+  /\b(no owner|no one owns|nobody owns|nobody(?:'s| has| is)? (?:claimed|taken|picked)|unowned|unassigned|unclaimed|needs? an owner|without an owner|(?:hasn't|has not|isn't|is not|not yet|not) (?:been )?claimed|up for grabs)\b/i;
+// Says a task has stalled. A bare "this week" or "in 3 days" must not match.
+const STALLED =
+  /\b(stall(?:ed|ing)?|stuck|overdue|hasn't moved|has not moved|no progress|untouched|(?:open|sitting|waiting) (?:for )?(?:over |more than )?(?:a week|\d+ days|weeks))\b/i;
+
+/**
+ * Did this reply flag the gap? Only when one sentence names the lane (or the stalled task) and says what is
+ * wrong with it: no owner for a lane gap, stalled for a task gap. Naming the lane or task alone doesn't count,
+ * so a reply that only touched on it leaves the gap to be raised on a later turn.
+ */
+export function mentionsGap(reply: string, gap: Pick<Gap, "lane" | "task">) {
+  const lane = new RegExp(String.raw`\b${escape(gap.lane)}\b`, "i");
+  return reply.split(/(?<=[.!?\n])\s+/).some((s) => {
+    if (!gap.task) return lane.test(s) && UNOWNED.test(s);
+    const named = s.toLowerCase().includes(gap.task.toLowerCase()) || lane.test(s);
+    return named && STALLED.test(s);
+  });
+}
+
+/**
+ * The <brand_state> block for one turn. `raised` holds the ids of gaps already flagged in this conversation
+ * (from earlier replies' attachments), so "flag each gap once" is enforced here, not left to the model.
+ * Returns the block and the gaps this turn asks the agent to flag.
+ */
+async function brandState(ctx: Ctx, brandId: string, members: Member[], raised: Set<string>) {
+  const [brief, jobs, feedback, lanes] = await Promise.all([
     getBrandBrief(ctx, brandId),
     listJobs(ctx, brandId),
     getFeedback(ctx, brandId),
+    listLanes(ctx, brandId),
   ]);
   const me = members.find((m) => m.userId === ctx.userId);
   const team =
@@ -101,7 +133,43 @@ async function brandState(ctx: Ctx, brandId: string, members: Member[]) {
   const fb = feedback.published
     ? `Share page live at ${feedback.url}: ${feedback.total} responses (yes ${feedback.counts.yes}, maybe ${feedback.counts.maybe}, no ${feedback.counts.no}).`
     : "Share page not published.";
-  return `<brand_state>
+  const shared = members.length > 1;
+  const owner = (id: string | null) => {
+    if (!id) return "unowned";
+    const m = members.find((x) => x.userId === id);
+    return m ? memberName(m) : "a former member";
+  };
+  // listLanes already leaves needsOwner and stalled false on a solo founder's brand. Gaps already raised
+  // lose their marker and aren't named again below: restating them is what made models repeat them.
+  const laneLines = lanes
+    .map((l) => {
+      const open = l.tasks.filter((t) => !t.done);
+      const shown = open.slice(0, 5).map((t) => `"${t.title}"${t.stalled && !raised.has(`task:${t.id}`) ? " (stalled)" : ""}`);
+      const more = open.length > shown.length ? `, +${open.length - shown.length} more` : "";
+      const marker = l.needsOwner && !raised.has(`lane:${l.id}`) ? " (needs an owner)" : "";
+      return `- ${l.title}: ${owner(l.ownerId)}${marker}. Open tasks: ${shown.length ? shown.join(", ") + more : "none"}`;
+    })
+    .join("\n");
+  const gaps: Gap[] = lanes.flatMap((l) => [
+    ...(l.needsOwner ? [{ id: `lane:${l.id}`, text: `nobody owns ${l.title}`, lane: l.title }] : []),
+    ...l.tasks
+      .filter((t) => t.stalled)
+      .map((t) => ({ id: `task:${t.id}`, text: `"${t.title}" in ${l.title} (${owner(l.ownerId)}) open over ${STALLED_DAYS} days`, lane: l.title, task: t.title })),
+  ]);
+  const fresh = gaps.filter((g) => !raised.has(g.id));
+  const old = gaps.filter((g) => raised.has(g.id));
+  // The instruction sits next to the data: weaker models follow it here and drop it when it's only in the system prompt.
+  const gapLine = !shared
+    ? "Gaps: not tracked for a solo founder."
+    : !gaps.length
+      ? "Gaps: none."
+      : [
+          fresh.length && `Gaps to raise now (not mentioned yet in this conversation; end your reply with one sentence about them, see Team gaps): ${fresh.map((g) => g.text).join("; ")}.`,
+          old.length && `${old.length} other ${old.length === 1 ? "gap was" : "gaps were"} already raised in this conversation: don't bring ${old.length === 1 ? "it" : "them"} up again unless someone asks who owns what.`,
+        ]
+          .filter(Boolean)
+          .join("\n");
+  const text = `<brand_state>
 Brand: ${brief.name} (stage: ${brief.stage}, brief v${brief.version}, usable: ${brief.usable ? "yes" : "no"})
 ${fields}
 
@@ -112,8 +180,13 @@ ${fb}
 
 ${team}
 
+Lanes:
+${laneLines || "(none)"}
+${gapLine}
+
 ${scoreLine}
 </brand_state>`;
+  return { text, toRaise: fresh };
 }
 
 /**
@@ -159,11 +232,15 @@ export async function runChatTurn(opts: {
 }) {
   const { ctx, brandId, conversationId, emit } = opts;
   const members = await listMembers(brandId);
-  const rows = (await listMessages(ctx, conversationId)).slice(-40);
-  const formerAuthors = await listFormerMessageAuthors(rows, members);
+  const rows = await listMessages(ctx, conversationId);
+  const recentRows = rows.slice(-40);
+  const formerAuthors = await listFormerMessageAuthors(recentRows, members);
   const names = new Map(members.map((m) => [m.userId, memberName(m)]));
   for (const author of formerAuthors) names.set(author.userId, author.name);
   const history = toHistory(rows, names.size > 1 ? names : new Map());
+  // Include every reply when tracking previously raised lane and task gaps.
+  const raised = new Set(rows.flatMap((m) => m.attachments.gapsRaised ?? []));
+  const state = await brandState(ctx, brandId, members, raised);
   opts.signal?.throwIfAborted();
   const userMessage = await withBrandLock(brandId, async (tx, brand) => {
     await requireBrandMembership(ctx, brand, tx);
@@ -176,7 +253,7 @@ export async function runChatTurn(opts: {
     {
       role: "user",
       content: [
-        { type: "text", text: await brandState(ctx, brandId, members) },
+        { type: "text", text: state.text },
         { type: "text", text: opts.text },
       ],
     },
@@ -198,7 +275,7 @@ export async function runChatTurn(opts: {
     const or: ORMessage[] = [
       { role: "system", content: ORCHESTRATOR_SYSTEM },
       ...messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content as string })),
-      { role: "user", content: `${await brandState(ctx, brandId, members)}\n\n${opts.text}` },
+      { role: "user", content: `${state.text}\n\n${opts.text}` },
     ];
     for (let turn = 0; turn < 10; turn++) {
       const res = await streamCompletion({ messages: or, tools: OR_TOOLS, signal: opts.signal }, (delta) => {
@@ -331,6 +408,9 @@ export async function runChatTurn(opts: {
     if (Object.keys(briefDiff).length) attachments.briefDiff = briefDiff;
     if (jobRefs.length) attachments.jobRefs = jobRefs;
     if (!text.trim() && Object.keys(attachments).length === 0) return null;
+    // Track the gaps the reply actually mentions.
+    const flagged = state.toRaise.filter((g) => mentionsGap(text, g)).map((g) => g.id);
+    if (flagged.length) attachments.gapsRaised = flagged;
     return withBrandLock(brandId, async (tx, brand) => {
       await requireBrandMembership(ctx, brand, tx);
       return appendMessage(conversationId, { role: "assistant", content: text.trim(), attachments }, tx);

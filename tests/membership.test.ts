@@ -469,13 +469,13 @@ it("denies private MCP tools with an existing and a refreshed token while preser
   if (!("client_id" in client) || !client.client_id) throw new Error("OAuth client registration failed");
   const verifier = "c5-verifier".repeat(6);
   const code = await createAuthCode({
-    clientId: client.client_id, userId: operator.userId, redirectUri,
+    clientId: client.client_id, userId: operator.userId, redirectUri, scope: "brand:read",
     codeChallenge: createHash("sha256").update(verifier).digest("base64url"),
   });
   const credentials = await exchangeToken(new URLSearchParams({
     grant_type: "authorization_code", client_id: client.client_id, code, code_verifier: verifier, redirect_uri: redirectUri,
   }), null);
-  if (!("access_token" in credentials)) throw new Error("OAuth code exchange failed");
+  if (!("access_token" in credentials) || !credentials.access_token || !credentials.refresh_token) throw new Error("OAuth code exchange failed");
 
   async function call(token: string, name: string, args = {}) {
     const response = await postMcp(new Request(`${base}/api/mcp`, {
@@ -499,7 +499,7 @@ it("denies private MCP tools with an existing and a refreshed token while preser
   const refreshed = await exchangeToken(new URLSearchParams({
     grant_type: "refresh_token", client_id: client.client_id, refresh_token: credentials.refresh_token,
   }), null);
-  if (!("access_token" in refreshed)) throw new Error("OAuth refresh failed");
+  if (!("access_token" in refreshed) || !refreshed.access_token) throw new Error("OAuth refresh failed");
   const list = (await call(refreshed.access_token, "list_brands")).content.at(-1).text;
   expect(JSON.parse(list).map(({ id }: { id: string }) => id)).toContain(other.id);
   expect(JSON.parse(list).map(({ id }: { id: string }) => id)).not.toContain(brand.id);

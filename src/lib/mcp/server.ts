@@ -2,30 +2,66 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { INTERVIEW_SCRIPT, JOBS_GUIDE } from "@/lib/agent/prompts";
 import { BRIEF_LABELS, type BriefFieldKey } from "@/lib/brief";
+import { BRAND_SCOPES, type Scope } from "@/lib/scopes";
 import { getMemberBrand } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
 import { logAgentActivity } from "@/lib/services/conversations";
 import { appUrl } from "@/lib/stripe";
 import { runTool, toolsFor } from "@/lib/tools";
 
-const MCP_PREAMBLE = `You are working with Vybd, a workspace where founders shape brand ideas into a living Brand Brief and buy real work on it (market research, supplier sourcing) from Vybd agents and operators. The brief is saved in the founder's Vybd account and shows up live in the Vybd web app.
+const INTRO = `You are working with Vybd, a workspace where founders shape brand ideas into a living Brand Brief and buy real work on it (market research, supplier sourcing) from Vybd agents and operators. The brief is saved in the founder's Vybd account and shows up live in the Vybd web app.`;
 
-Start by calling list_brands. If the founder is describing a new idea, call create_brand with a working name; if it matches an existing brand, use that one. Then run the interview below, writing to the brief with update_brand_brief as you learn things.
+/**
+ * The MCP instructions, written for what this token can do: it only names tools the agent can see,
+ * and says plainly where to send the founder for the rest.
+ */
+export function mcpPreamble(scopes: readonly Scope[]) {
+  const web = `${appUrl()}/brands/<brandId>`;
+  const read = scopes.includes("brand:read");
+  const write = scopes.includes("brand:write");
+  const approve = scopes.includes("jobs:approve");
+  const parts = [INTRO];
 
-Jobs that come back with researchTask run on you: say you're starting, do the research with your own web search, then call submit_job_result. Never invent competitors, prices or URLs.
+  if (read && write) {
+    parts.push(
+      "Start by calling list_brands. If the founder is describing a new idea, call create_brand with a working name; if it matches an existing brand, use that one. Then run the interview below, writing to the brief with update_brand_brief as you learn things.",
+      "Jobs that come back with researchTask run on you: say you're starting, do the research with your own web search, then call submit_job_result. Never invent competitors, prices or URLs.",
+    );
+  } else if (read) {
+    parts.push(
+      `This connection is read-only: it can read brands, briefs, jobs and lanes but can't change anything. Start by calling list_brands. When the founder wants to create or change something, send them to ${web}.`,
+    );
+  } else {
+    parts.push(`This connection can't read brands, briefs or jobs; only use the tools you've been given. Send the founder to ${appUrl()} for the rest.`);
+  }
 
-The founder can open any brand in the Vybd web app at ${appUrl()}/brands/<brandId> to see the brief, jobs and team; mention it when it helps.
+  if (approve) {
+    parts.push("Only call approve_job on the founder's explicit instruction.");
+  } else if (write) {
+    parts.push(`This connection can't approve jobs. After a quote, send the founder to ${web} to approve it there.`);
+  }
 
-End every reply with one suggested next step the founder can say yes to. Once the brief is usable, offer: a market snapshot, a feedback page (create_share_page), finding suppliers, or inviting a friend to build it together (invite_member).`;
+  parts.push(`The founder can open any brand in the Vybd web app at ${web} to see the brief, jobs and team; mention it when it helps.`);
+  parts.push(
+    write
+      ? "End every reply with one suggested next step the founder can say yes to. Once the brief is usable, offer: a market snapshot, customer research, a feedback page (create_share_page), finding suppliers, or inviting a friend to build it together (invite_member)."
+      : "End every reply with one suggested next step the founder can say yes to.",
+  );
+  return parts.join("\n\n");
+}
 
-export function interviewPrompt(idea?: string) {
-  return `${MCP_PREAMBLE}
+export function interviewPrompt(idea?: string, scopes: readonly Scope[] = BRAND_SCOPES) {
+  return `${mcpPreamble(scopes)}
 
 ${INTERVIEW_SCRIPT}
 
 ${JOBS_GUIDE}
 
-Payments: approve_job returns a checkout link for paid jobs. Give the founder the link to open; never say a payment happened.${
+${
+    scopes.includes("jobs:approve")
+      ? "Payments: approve_job returns a checkout link for paid jobs. Give the founder the link to open; never say a payment happened."
+      : "Payments: the founder approves and pays for jobs in the Vybd web app; never say a payment happened."
+  }${
     idea ? `\n\nThe founder's idea, in their words: ${idea}` : "\n\nAsk the founder what they're thinking of making."
   }`;
 }
@@ -110,22 +146,28 @@ export function activityLine(tool: string, args: unknown, result: unknown): { br
   }
 }
 
-/** Build an MCP server bound to one signed-in user. Tools are the same table the web agent uses. */
-export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null } = {}) {
+/**
+ * Build an MCP server bound to one signed-in user. Tools are the same table the web agent uses,
+ * narrowed to the token's scopes: tools it can't call aren't listed, and runTool refuses them anyway.
+ */
+export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null; scopes: readonly Scope[] }) {
   const client = opts.clientName?.trim() || "an AI agent";
+  const { scopes } = opts;
+  const preamble = mcpPreamble(scopes);
+  const has = (...needed: Scope[]) => needed.every((s) => scopes.includes(s));
   // Connected assistants act as teammates. Operator access belongs to the ops console.
   const teamCtx: Ctx = { userId: ctx.userId, role: "user" };
   const server = new McpServer(
     { name: "vybd", version: "1.0.0" },
-    { instructions: MCP_PREAMBLE },
+    { instructions: preamble },
   );
 
-  for (const tool of toolsFor("mcp")) {
+  for (const tool of toolsFor("mcp", scopes)) {
     server.registerTool(
       tool.name,
       { description: tool.description, inputSchema: tool.input },
       async (args: unknown) => {
-        const res = await runTool(tool.name, args, { ctx: teamCtx, surface: "mcp" });
+        const res = await runTool(tool.name, args, { ctx: teamCtx, surface: "mcp", scopes });
         if (!res.ok) return { content: [{ type: "text" as const, text: res.error }], isError: true };
         const activity = "writes" in tool && tool.writes ? activityLine(tool.name, args, res.result) : null;
         if (activity) {
@@ -150,7 +192,8 @@ export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null } =
     );
   }
 
-  server.registerPrompt(
+  // Register only the prompts whose steps this token can carry out.
+  if (has("brand:read", "brand:write")) server.registerPrompt(
     "start_brand_interview",
     {
       title: "Start a Vybd brand interview",
@@ -158,11 +201,11 @@ export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null } =
       argsSchema: { idea: z.string().optional().describe("The idea in the founder's own words") },
     },
     ({ idea }) => ({
-      messages: [{ role: "user", content: { type: "text", text: interviewPrompt(idea) } }],
+      messages: [{ role: "user", content: { type: "text", text: interviewPrompt(idea, scopes) } }],
     }),
   );
 
-  server.registerPrompt(
+  if (has("brand:read")) server.registerPrompt(
     "brand_status",
     {
       title: "Where is my brand?",
@@ -175,16 +218,16 @@ export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null } =
           role: "user",
           content: {
             type: "text",
-            text: `${MCP_PREAMBLE}
+            text: `${preamble}
 
-Give me a short status of ${brand ? `my brand "${brand}"` : "my most recent brand"}: call list_brands, then get_brand_brief and list_jobs for it. Reply in under 120 words: what the brief says in one line, which fields are missing, what jobs are running or done, and the one next step you'd take. End with the web link ${appUrl()}/brands/<brandId>.`,
+Give me a short status of ${brand ? `my brand "${brand}"` : "my most recent brand"}: call list_brands, then get_brand_brief, list_jobs and list_lanes for it. Reply in under 120 words: what the brief says in one line, which fields are missing, what jobs are running or done, team gaps (lanes with needsOwner: true and tasks with stalled: true, by name, or "none"), and the one next step you'd take. End with the web link ${appUrl()}/brands/<brandId>.`,
           },
         },
       ],
     }),
   );
 
-  server.registerPrompt(
+  if (has("brand:read", "brand:write", "jobs:approve")) server.registerPrompt(
     "run_market_snapshot",
     {
       title: "Run a market snapshot",
@@ -197,9 +240,31 @@ Give me a short status of ${brand ? `my brand "${brand}"` : "my most recent bran
           role: "user",
           content: {
             type: "text",
-            text: `${MCP_PREAMBLE}
+            text: `${preamble}
 
 Run a market snapshot for ${brand ? `my brand "${brand}"` : "my most recent brand"}. Steps: list_brands, get_brand_brief (if it isn't usable yet, ask me the missing questions first), quote_job with type market_snapshot, then approve_job (I approve). If the job returns researchTask, do that research yourself with web search and call submit_job_result. If it's rejected, fix and resubmit. Finish with the open lane in one sentence and the web link.`,
+          },
+        },
+      ],
+    }),
+  );
+
+  if (has("brand:read", "brand:write", "jobs:approve")) server.registerPrompt(
+    "run_customer_research",
+    {
+      title: "Run customer research",
+      description: "Research 2–4 customer segments, pains in customers' words with sources, alternatives today, and willingness to pay.",
+      argsSchema: { brand: z.string().optional().describe("Brand name; defaults to the most recent") },
+    },
+    ({ brand }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `${preamble}
+
+Run customer research for ${brand ? `my brand "${brand}"` : "my most recent brand"}. Steps: list_brands, get_brand_brief (if it isn't usable yet, ask me the missing questions first), quote_job with type customer_research, then approve_job (I approve). If the job returns researchTask, use any share-page feedback included in it plus your own web search and call submit_job_result. If it's rejected, fix and resubmit. Finish with the top customer segments, willingness-to-pay range, and the web link.`,
           },
         },
       ],

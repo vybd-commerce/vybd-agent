@@ -4,10 +4,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { eq } from "drizzle-orm";
 import { db, schema, sql } from "@/db";
-import { createMcpServer } from "@/lib/mcp/server";
+import { createMcpServer, mcpPreamble } from "@/lib/mcp/server";
+import { ALL_SCOPES, type Scope } from "@/lib/scopes";
 import { createBrand } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
 import { latestConversation } from "@/lib/services/conversations";
+import { runTool } from "@/lib/tools";
 import { acceptInvite, getOrCreateInvite } from "@/lib/services/invites";
 import { listLanes, type Lane, type LaneTask } from "@/lib/services/lanes";
 
@@ -24,8 +26,8 @@ async function activity(brandId: string) {
   return rows.filter((m) => m.attachments.mcpActivity);
 }
 
-async function connect(ctx: Ctx, clientName?: string) {
-  const server = createMcpServer(ctx, { clientName });
+async function connect(ctx: Ctx, clientName?: string, scopes: readonly Scope[] = ALL_SCOPES) {
+  const server = createMcpServer(ctx, { clientName, scopes });
   const [a, b] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test", version: "1.0.0" });
   clients.push(client);
@@ -94,7 +96,7 @@ describe("MCP lane tools", () => {
 
   it("lists the ordered lanes and checklists only for an accessible brand", async () => {
     const { brandId, lanes } = await teamBrand();
-    const listed = await success<(Lane & { tasks: LaneTask[] })[]>(teammate, "list_lanes", { brandId }, "4 lanes, 0 claimed.");
+    const listed = await success<(Lane & { tasks: LaneTask[] })[]>(teammate, "list_lanes", { brandId }, "4 lanes, 0 claimed. Needs an owner: Positioning, Product.");
     expect(listed.map((lane) => lane.title)).toEqual(["Positioning", "Research", "Product", "Sourcing"]);
     expect(listed.map((lane) => lane.id)).toEqual(lanes.map((lane) => lane.id));
     expect(listed.every((lane) => lane.ownerId === null && lane.tasks.length === 0)).toBe(true);
@@ -116,7 +118,7 @@ describe("MCP lane tools", () => {
     const { brandId, lanes } = await teamBrand();
     const upperBrandId = brandId.toUpperCase();
     const args = { brandId: upperBrandId, laneId: lanes[1].id };
-    await success(teammate, "list_lanes", { brandId }, "4 lanes, 0 claimed.");
+    await success(teammate, "list_lanes", { brandId }, "4 lanes, 0 claimed. Needs an owner: Positioning, Product.");
     expect(await activity(brandId)).toHaveLength(0);
 
     await success(teammate, "claim_lane", args, "You own the Research lane.");
@@ -183,11 +185,32 @@ describe("MCP lane tools", () => {
     await failure(teammate, "update_task", { ...update, done: "true" }, "done");
     expect(await success<LaneTask>(teammate, "update_task", update, "Marked “Interview buyers” complete."))
       .toMatchObject({ id: task.id, done: true, doneBy: member.userId });
-    const listed = await success<(Lane & { tasks: LaneTask[] })[]>(founder, "list_lanes", { brandId }, "4 lanes, 1 claimed.");
+    const listed = await success<(Lane & { tasks: LaneTask[] })[]>(founder, "list_lanes", { brandId }, "4 lanes, 1 claimed. Needs an owner: Positioning, Product.");
     expect(listed[1].tasks).toMatchObject([{ id: task.id, done: true, doneBy: member.userId }]);
     expect(await success<LaneTask>(teammate, "update_task", { ...update, done: false }, "Marked “Interview buyers” incomplete."))
       .toMatchObject({ id: task.id, done: false, doneBy: null });
     expect((await listLanes(owner, brandId))[1].tasks).toMatchObject([{ id: task.id, done: false, doneBy: null }]);
+  });
+
+  it("reports stalled tasks and unowned lanes, and no gaps on a solo brand", async () => {
+    const { brandId, lanes } = await teamBrand();
+    await success(teammate, "claim_lane", { brandId, laneId: lanes[2].id }, "You own the Product lane.");
+    const task = await success<LaneTask>(founder, "add_task", { brandId, laneId: lanes[2].id, title: "Pick a dropper bottle" }, "Added “Pick a dropper bottle”.");
+    const eightDaysAgo = new Date(Date.now() - 8 * 86_400_000);
+    await db.update(schema.laneTasks).set({ createdAt: eightDaysAgo }).where(eq(schema.laneTasks.id, task.id));
+
+    type Listed = (Lane & { needsOwner: boolean; tasks: (LaneTask & { stalled: boolean })[] })[];
+    const listed = await success<Listed>(teammate, "list_lanes", { brandId }, "4 lanes, 1 claimed. Needs an owner: Positioning. 1 stalled task.");
+    expect(listed.map((l) => l.needsOwner)).toEqual([true, false, false, false]);
+    expect(listed[2].tasks).toMatchObject([{ id: task.id, stalled: true }]);
+
+    const status = await founder.getPrompt({ name: "brand_status", arguments: {} });
+    const text = (status.messages[0].content as { text: string }).text;
+    expect(text).toContain("list_lanes");
+    expect(text).toContain("tasks with stalled: true");
+
+    const solo = await createBrand(owner, { name: "Solo MCP" });
+    await success(founder, "list_lanes", { brandId: solo.id }, "4 lanes, 0 claimed.");
   });
 
   it("accepts an uppercase brand UUID for all four lane mutations", async () => {
@@ -236,7 +259,7 @@ describe("MCP server", () => {
     const tools = (await client.listTools()).tools.map((t) => t.name);
     expect(tools).toContain("submit_job_result");
     const prompts = (await client.listPrompts()).prompts.map((p) => p.name);
-    expect(prompts).toEqual(expect.arrayContaining(["start_brand_interview", "brand_status", "run_market_snapshot"]));
+    expect(prompts).toEqual(expect.arrayContaining(["start_brand_interview", "brand_status", "run_market_snapshot", "run_customer_research"]));
   });
 
   it("leads tool output with a readable line", async () => {
@@ -287,5 +310,76 @@ describe("MCP server", () => {
     expect(summaries).toContain(`Quoted ${job.title} · ${job.price}`);
     expect(summaries.some((s) => s.startsWith(`Approved ${job.title}`))).toBe(true);
     expect(summaries).toContain("Published the share page");
+  });
+});
+
+describe("MCP scopes", () => {
+  let brandId: string;
+  let reader: Client;
+
+  beforeAll(async () => {
+    const brand = JSON.parse(text(await client.callTool({ name: "create_brand", arguments: { name: "Scoped" } })));
+    brandId = brand.id;
+    reader = await connect({ userId, role: "user" }, "Read-only agent", ["brand:read"]);
+  });
+
+  it("lists only the tools a brand:read token may call", async () => {
+    const names = (await reader.listTools()).tools.map((t) => t.name);
+    expect(names).toContain("get_brand_brief");
+    expect(names).toContain("list_lanes");
+    expect(names).not.toContain("update_brand_brief");
+    expect(names).not.toContain("approve_job");
+    expect(names).not.toContain("create_brand");
+  });
+
+  it("offers a brand:read token only the prompts it can carry out, and tells it it's read-only", async () => {
+    const prompts = (await reader.listPrompts()).prompts.map((p) => p.name);
+    expect(prompts).toEqual(["brand_status"]);
+    expect(reader.getInstructions()).toContain("read-only");
+  });
+
+  it("refuses update_brand_brief from a brand:read token and leaves the brief unchanged", async () => {
+    const before = JSON.parse(text(await reader.callTool({ name: "get_brand_brief", arguments: { brandId } })));
+    const res = await reader.callTool({ name: "update_brand_brief", arguments: { brandId, fields: { price: "$12" } } });
+    expect(res.isError).toBe(true);
+    const after = JSON.parse(text(await reader.callTool({ name: "get_brand_brief", arguments: { brandId } })));
+    expect(after.version).toBe(before.version);
+  });
+
+  it("has runTool refuse update_brand_brief for a brand:read caller, as the REST mirror will call it", async () => {
+    const ctx: Ctx = { userId, role: "user" };
+    const before = JSON.parse(text(await reader.callTool({ name: "get_brand_brief", arguments: { brandId } })));
+    const res = await runTool("update_brand_brief", { brandId, fields: { price: "$12" } }, { ctx, surface: "mcp", scopes: ["brand:read"] });
+    expect(res.ok).toBe(false);
+    expect(!res.ok && res.error).toContain("brand:write");
+    const none = await runTool("update_brand_brief", { brandId, fields: { price: "$12" } }, { ctx, surface: "mcp" });
+    expect(none.ok).toBe(false);
+    const after = JSON.parse(text(await reader.callTool({ name: "get_brand_brief", arguments: { brandId } })));
+    expect(after.version).toBe(before.version);
+  });
+
+  it("only names tools a token can call in its instructions", () => {
+    const readOnly = mcpPreamble(["brand:read"]);
+    for (const name of ["create_brand", "update_brand_brief", "submit_job_result", "create_share_page", "invite_member", "approve_job"]) {
+      expect(readOnly).not.toContain(name);
+    }
+    expect(readOnly).not.toContain("After a quote");
+    const writer = mcpPreamble(["brand:read", "brand:write"]);
+    expect(writer).toContain("update_brand_brief");
+    expect(writer).toContain("can't approve jobs");
+    expect(mcpPreamble(ALL_SCOPES)).not.toContain("can't");
+  });
+
+  it("lets a brand:write token quote but not approve without jobs:approve", async () => {
+    const writer = await connect({ userId, role: "user" }, "Writer", ["brand:read", "brand:write"]);
+    await writer.callTool({
+      name: "update_brand_brief",
+      arguments: { brandId, fields: { oneLiner: "Scoped soap", customer: "Testers", positioning: "Least privilege" } },
+    });
+    const quoted = await writer.callTool({ name: "quote_job", arguments: { brandId, type: "market_snapshot" } });
+    expect(quoted.isError).not.toBe(true);
+    const job = JSON.parse(text(quoted));
+    const approved = await writer.callTool({ name: "approve_job", arguments: { jobId: job.id } });
+    expect(approved.isError).toBe(true);
   });
 });

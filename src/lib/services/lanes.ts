@@ -23,7 +23,39 @@ export async function createDefaultLanes(brandId: string) {
     .onConflictDoNothing();
 }
 
-/** Lanes with their tasks, in display order. Operators can read too. */
+type Stage = typeof schema.brandStage.enumValues[number];
+
+/** Lanes that need an owner at each stage. An unowned lane outside this list is still a gap once it has open tasks. */
+export const STAGE_LANES: Record<Stage, string[]> = {
+  brief: ["positioning", "product"],
+  validate: ["positioning", "research", "product"],
+  source: ["product", "sourcing"],
+  store: ["product", "sourcing"],
+  launch: ["product", "sourcing"],
+};
+
+/** An open task in an owned lane that nobody has ticked for this long counts as stalled. */
+export const STALLED_DAYS = 7;
+
+/**
+ * Mark the gaps on a brand's lanes: `needsOwner` on unowned lanes the stage needs (or that already have
+ * open tasks), and `stalled` on open tasks in owned lanes older than STALLED_DAYS. Lanes split work between
+ * people, so a solo founder's brand (`shared: false`) has no gaps. Web chat, MCP and the CLI all read these flags.
+ */
+export function withGaps<T extends Pick<Lane, "key" | "ownerId"> & { tasks: Pick<LaneTask, "done" | "createdAt">[] }>(
+  stage: Stage,
+  lanes: T[],
+  { shared, now = new Date() }: { shared: boolean; now?: Date },
+): (Omit<T, "tasks"> & { needsOwner: boolean; tasks: (T["tasks"][number] & { stalled: boolean })[] })[] {
+  const cutoff = now.getTime() - STALLED_DAYS * 86_400_000;
+  return lanes.map((lane) => ({
+    ...lane,
+    needsOwner: shared && lane.ownerId === null && (STAGE_LANES[stage].includes(lane.key) || lane.tasks.some((t) => !t.done)),
+    tasks: lane.tasks.map((t) => ({ ...t, stalled: shared && lane.ownerId !== null && !t.done && t.createdAt.getTime() < cutoff })),
+  }));
+}
+
+/** Lanes with their tasks and gaps (see withGaps), in display order. Operators can read too. */
 export async function listLanes(ctx: Ctx, brandId: string) {
   const lanes = await listLanesForBrand(await getBrand(ctx, brandId));
   await getBrand(ctx, brandId);
@@ -32,10 +64,10 @@ export async function listLanes(ctx: Ctx, brandId: string) {
 
 /** Use only with a brand already authorized for the current caller. */
 export async function listLanesForBrand(brand: Brand) {
-  const lanes = await db.query.lanes.findMany({
-    where: eq(schema.lanes.brandId, brand.id),
-    orderBy: asc(schema.lanes.position),
-  });
+  const [lanes, members] = await Promise.all([
+    db.query.lanes.findMany({ where: eq(schema.lanes.brandId, brand.id), orderBy: asc(schema.lanes.position) }),
+    db.$count(schema.brandMembers, eq(schema.brandMembers.brandId, brand.id)),
+  ]);
   const tasks = lanes.length
     ? await db.query.laneTasks.findMany({
         where: inArray(
@@ -45,7 +77,11 @@ export async function listLanesForBrand(brand: Brand) {
         orderBy: [asc(schema.laneTasks.position), asc(schema.laneTasks.createdAt)],
       })
     : [];
-  return lanes.map((lane) => ({ ...lane, tasks: tasks.filter((t) => t.laneId === lane.id) }));
+  return withGaps(
+    brand.stage,
+    lanes.map((lane) => ({ ...lane, tasks: tasks.filter((t) => t.laneId === lane.id) })),
+    { shared: members > 1 },
+  );
 }
 
 /** Resolve the target before locking its brand, then recheck the caller under the lock. */

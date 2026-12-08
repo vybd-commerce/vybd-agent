@@ -126,6 +126,67 @@ export const DEMO_SNAPSHOT = {
   proposedEdits: [{ label: "Sharpen positioning", patch: { positioning: "The calm, refillable scalp ritual for women in their 40s" } }],
 };
 
+export const DEMO_CUSTOMER_RESEARCH = {
+  segments: [
+    {
+      name: "Postpartum moms (30–42)",
+      who: "Women 4–18 months after birth noticing shedding at the temples who want something safe while breastfeeding or recovering.",
+      whyTheyBuy: "Wants a gentle, non-prescription daily step that restores confidence without harsh chemicals.",
+      willingnessToPay: "$32–$48",
+    },
+    {
+      name: "Perimenopause ritualists (42–55)",
+      who: "Women noticing gradual crown thinning who already spend on clean skincare and want hair care to feel just as elevated.",
+      whyTheyBuy: "Wants scalp health and density without clinical-looking pharmacy bottles.",
+      willingnessToPay: "$40–$65",
+    },
+    {
+      name: "Burned-out serum switchers (28–45)",
+      who: "Buyers who tried greasy oils or irritating foams, quit after three weeks, and still want a lighter daily routine.",
+      whyTheyBuy: "Wants fast-absorbing, non-greasy application and simple refills.",
+      willingnessToPay: "$30–$45",
+    },
+  ],
+  pains: [
+    {
+      quote: "Minoxidil made my scalp itch and feel greasy, and I hated hiding the bottle behind my skincare.",
+      source: "Reddit r/FemaleHairLoss",
+      sourceUrl: "https://www.reddit.com/r/FemaleHairLoss/",
+    },
+    {
+      quote: "Everything for thinning hair looks like a medical prescription or costs $88 a month forever.",
+      source: "Sephora scalp serum reviews",
+      sourceUrl: "https://www.sephora.com/",
+    },
+  ],
+  alternatives: [
+    { name: "Minoxidil foam (Rogaine)", typicalPrice: "$15–$25/mo", shortcoming: "Feels clinical, dries hair out, and triggers dread-shedding." },
+    { name: "Nutrafol / biotin gummies", typicalPrice: "$20–$88/mo", shortcoming: "Slow to show results and expensive recurring pill burden." },
+    { name: "DIY rosemary oil", typicalPrice: "$12–$18", shortcoming: "Heavy, smells medicinal, and stains pillowcases." },
+  ],
+  willingnessToPay: {
+    low: 32,
+    high: 55,
+    sweetSpot: 38,
+    currency: "USD" as const,
+    rationale: "Buyers anchor above drugstore rosemary oils ($15) and below Nutrafol ($88), with strongest trial intent around $36–$42 for a starter kit.",
+  },
+  proposedEdits: [
+    {
+      label: "Sharpen customer",
+      patch: { customer: "Women 35–50 navigating postpartum or perimenopause thinning who already buy clean skincare and want a non-clinical daily ritual" },
+    },
+    {
+      label: "Sharpen problem",
+      patch: { problem: "Current thinning treatments feel harsh, greasy, and embarrassing to leave out—or cost $88/month in endless pills" },
+    },
+    {
+      label: "Confirm price range",
+      patch: { price: "$38 starter kit (willingness to pay $32–$55)" },
+    },
+  ],
+};
+
 export const DEMO_REPORT = `# Brand research: scalp oil for thinning hair
 
 ## Market
