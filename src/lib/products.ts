@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-/** Keeps <brand_state> and find_suppliers specs a readable size. */
+/** With the field limits below, keeps <brand_state>, find_suppliers specs and job tool results a bounded size. */
 export const MAX_PRODUCTS = 25;
 
 const MAX_USD = 1_000_000;
@@ -11,18 +11,18 @@ const MAX_USD = 1_000_000;
  */
 export const productFieldsSchema = z.object({
   name: z.string().trim().min(1).max(120).describe("Product name, e.g. 'Scalp oil 50ml'. Unique within the brand."),
-  description: z.string().trim().max(2000).optional().describe("What it is and what it does."),
-  materials: z.string().trim().max(1000).optional().describe("Materials, formulation or ingredients."),
-  dimensions: z.string().trim().max(200).optional().describe("Size, e.g. '10 x 4 x 4 cm' or '50 ml'."),
-  weight: z.string().trim().max(100).optional().describe("Weight, e.g. '120 g'."),
+  description: z.string().trim().max(1000).optional().describe("What it is and what it does."),
+  materials: z.string().trim().max(500).optional().describe("Materials, formulation or ingredients."),
+  dimensions: z.string().trim().max(100).optional().describe("Size, e.g. '10 x 4 x 4 cm' or '50 ml'."),
+  weight: z.string().trim().max(50).optional().describe("Weight, e.g. '120 g'."),
   targetUnitCost: z.number().nonnegative().max(MAX_USD).nullable().optional().describe("Target landed cost per unit in USD."),
   targetMoq: z.number().int().positive().max(10_000_000).nullable().optional().describe("Largest minimum order quantity the founder can take, in units."),
   targetRetailPrice: z.number().nonnegative().max(MAX_USD).nullable().optional().describe("Planned retail price in USD."),
   referenceLinks: z
-    .array(z.url({ protocol: /^https?$/ }).max(2000))
-    .max(10)
+    .array(z.url({ protocol: /^https?$/ }).max(300))
+    .max(5)
     .optional()
-    .describe("Up to 10 http(s) links: reference products, competitors, mood boards. Replaces the whole list."),
+    .describe("Up to 5 http(s) links: reference products, competitors, mood boards. Replaces the whole list."),
 });
 
 export const productPatchSchema = productFieldsSchema.partial();

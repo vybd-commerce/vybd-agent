@@ -11,7 +11,7 @@ import { getOrCreateInvite } from "@/lib/services/invites";
 import { approveJob, getJob, listJobs, quoteJob, submitHostResult, type JobView } from "@/lib/services/jobs";
 import { addLaneTask, claimLane, listLanes, releaseLane, setLaneTaskDone } from "@/lib/services/lanes";
 import { listProducts, removeProduct, upsertProduct } from "@/lib/services/products";
-import { describeProduct, MAX_PRODUCTS, productFieldsSchema } from "@/lib/products";
+import { MAX_PRODUCTS, productFieldsSchema } from "@/lib/products";
 import { type Scope, SCOPES } from "@/lib/scopes";
 
 /**
@@ -336,7 +336,7 @@ export const TOOLS = [
     }),
     brandScoped: true,
     handler: async ({ brandId, ...input }, { ctx }) => upsertProduct(ctx, brandId, input),
-    headline: (p) => `${p.created ? "Added" : "Saved"} ${describeProduct(p)}`,
+    headline: (p) => `${p.created ? "Added" : p.changed ? "Saved" : "No changes to"} ${p.name}.`,
   }),
   tool({
     name: "remove_product",

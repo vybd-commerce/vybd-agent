@@ -42,6 +42,12 @@ function toColumns(patch: ProductPatch) {
   return Object.fromEntries(Object.entries(columns).filter(([, v]) => v !== undefined)) as Partial<typeof schema.products.$inferInsert>;
 }
 
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/** Writes to one brand's products run one at a time, so name checks, the MAX_PRODUCTS count and read-then-update hold. */
+const lockBrand = (tx: Tx, brandId: string) =>
+  tx.select({ id: schema.brands.id }).from(schema.brands).where(eq(schema.brands.id, brandId)).for("no key update");
+
 const sameName = (brandId: string, name: string) =>
   and(eq(schema.products.brandId, brandId), sql`lower(${schema.products.name}) = lower(${name})`);
 
@@ -74,8 +80,7 @@ export async function upsertProduct(
   const values = toColumns(productPatchSchema.parse(fields));
 
   const { row, created, changed } = await db.transaction(async (tx) => {
-    // Writes to one brand's products run one at a time, so the name check and the MAX_PRODUCTS count hold.
-    await tx.select({ id: schema.brands.id }).from(schema.brands).where(eq(schema.brands.id, brand.id)).for("no key update");
+    await lockBrand(tx, brand.id);
 
     const existing = productId
       ? await tx.query.products.findFirst({
@@ -128,10 +133,14 @@ export async function upsertProduct(
 /** Delete a product. Any team member can. */
 export async function removeProduct(ctx: Ctx, brandId: string, productId: string): Promise<ProductView> {
   const brand = await getMemberBrand(ctx, brandId);
-  const [removed] = await db
-    .delete(schema.products)
-    .where(and(eq(schema.products.id, productId), eq(schema.products.brandId, brand.id)))
-    .returning();
+  const [removed] = await db.transaction(async (tx) => {
+    // Same lock as upsertProduct: a delete can't land between its read and its update.
+    await lockBrand(tx, brand.id);
+    return tx
+      .delete(schema.products)
+      .where(and(eq(schema.products.id, productId), eq(schema.products.brandId, brand.id)))
+      .returning();
+  });
   if (!removed) throw new NotFoundError("Product not found");
   await emitBrandEvent(brand.id, { type: "products" });
   return toView(removed);

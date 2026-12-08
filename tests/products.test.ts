@@ -163,6 +163,27 @@ describe("products service", () => {
     expect(await listProducts(owner, brandId)).toHaveLength(1);
   });
 
+  it("answers \"Product not found\" when a remove races an update, never a crash", async () => {
+    const brandId = await teamBrand();
+    for (let i = 0; i < 10; i++) {
+      const p = await upsertProduct(owner, brandId, { name: `Race ${i}` });
+      const [update] = await Promise.allSettled([
+        upsertProduct(member, brandId, { productId: p.id, weight: "1 kg" }),
+        removeProduct(owner, brandId, p.id),
+      ]);
+      if (update.status === "rejected") expect(String(update.reason)).toContain("Product not found");
+    }
+    expect(await listProducts(owner, brandId)).toHaveLength(0);
+  });
+
+  it("bounds reference links: at most 5, each at most 300 characters", async () => {
+    const brandId = await teamBrand();
+    const link = (i: number) => `https://example.com/${i}`;
+    await expect(upsertProduct(owner, brandId, { name: "X", referenceLinks: [1, 2, 3, 4, 5, 6].map(link) })).rejects.toThrow();
+    await expect(upsertProduct(owner, brandId, { name: "X", referenceLinks: [`https://example.com/${"a".repeat(300)}`] })).rejects.toThrow();
+    await expect(upsertProduct(owner, brandId, { name: "X", referenceLinks: [1, 2, 3, 4, 5].map(link) })).resolves.toMatchObject({ created: true });
+  });
+
   it("removes a product once", async () => {
     const brandId = await teamBrand();
     const p = await upsertProduct(owner, brandId, oil);
@@ -243,7 +264,7 @@ describe("product tools over MCP", () => {
 
     expect((await call("list_products", { brandId })).headline).toBe("No products yet.");
     const saved = await call("upsert_product", { brandId: brandId.toUpperCase(), name: "Oil", targetUnitCost: 3 });
-    expect(saved.headline).toBe("Added Oil — target unit cost $3");
+    expect(saved.headline).toBe("Added Oil.");
     const same = await call("upsert_product", { brandId, productId: saved.json.id });
     expect(same.json).toMatchObject({ changed: false });
     await call("upsert_product", { brandId, name: "oil", targetMoq: 100 });

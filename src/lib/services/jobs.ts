@@ -115,7 +115,8 @@ export async function quoteJob(ctx: Ctx, brandId: string, type: string, specInpu
   await getMemberBrand(ctx, brandId);
   const def = jobType(type);
   await def.precheck?.(brandId);
-  const [brief, products] = await Promise.all([latestBrief(brandId), listProductsForBrand(brandId)]);
+  // Only job types that use saved products pay for loading them.
+  const [brief, products] = await Promise.all([latestBrief(brandId), def.withProducts ? listProductsForBrand(brandId) : []]);
   const drafted = def.draftSpec(brief.fields, products) as Record<string, unknown>;
   const merged = def.specSchema.parse({ ...drafted, ...stripEmpty(specInput) });
   const spec = (def.withProducts ? def.withProducts(merged, products) : merged) as Record<string, unknown>;

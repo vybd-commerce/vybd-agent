@@ -269,7 +269,7 @@ it("lists the brand's saved products in brand_state with their ids", async () =>
   expect(await turn()).toContain(`Products:\n- Scalp oil — materials: Jojoba; MOQ 500 units [${oil.id}]\n`);
 
   // A long record is clipped there; list_products has the rest.
-  await upsertProduct(ctx, brand.id, { productId: oil.id, description: "x".repeat(2000) });
+  await upsertProduct(ctx, brand.id, { productId: oil.id, description: "x".repeat(1000) });
   const line = (await turn()).split("\n").find((l) => l.includes(oil.id))!;
   expect(line).toContain("… (more in list_products)");
   expect(line.length).toBeLessThan(PRODUCT_LINE_MAX + 80);
