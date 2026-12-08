@@ -1,4 +1,4 @@
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, ne, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { MAX_PRODUCTS, productPatchSchema, toCents, type ProductPatch, type ProductView } from "@/lib/products";
 import { type Ctx, InvalidStateError, NotFoundError } from "./context";
@@ -95,8 +95,9 @@ export async function upsertProduct(
           ([k, v]) => v !== undefined && JSON.stringify(v) !== JSON.stringify(existing[k as keyof ProductRow]),
         ),
       ) as typeof values;
-      if (patch.name && patch.name.toLowerCase() !== existing.name.toLowerCase()) {
-        const clash = await tx.query.products.findFirst({ where: sameName(brand.id, patch.name) });
+      if (patch.name) {
+        // Same lower() as the unique index; JS case rules differ from Postgres' for some letters.
+        const clash = await tx.query.products.findFirst({ where: and(sameName(brand.id, patch.name), ne(schema.products.id, existing.id)) });
         if (clash) throw new InvalidStateError(`Another product is already named "${clash.name}"`);
       }
       if (!Object.keys(patch).length) return { row: existing, created: false, changed: false };
@@ -108,7 +109,7 @@ export async function upsertProduct(
       return { row: updated, created: false, changed: true };
     }
 
-    if (!values.name) throw new InvalidStateError("A new product needs a name");
+    if (!values.name) throw new InvalidStateError("Pass productId to change a product, or a name to find or create one");
     const count = await tx.$count(schema.products, eq(schema.products.brandId, brand.id));
     if (count >= MAX_PRODUCTS) {
       throw new InvalidStateError(`A brand can have up to ${MAX_PRODUCTS} products. Remove one before adding another.`);

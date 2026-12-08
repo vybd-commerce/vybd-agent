@@ -98,6 +98,9 @@ export function mentionsGap(reply: string, gap: Pick<Gap, "lane" | "task">) {
   });
 }
 
+/** Longest product line in <brand_state>. */
+export const PRODUCT_LINE_MAX = 300;
+
 /**
  * The <brand_state> block for one turn. `raised` holds the ids of gaps already flagged in this conversation
  * (from earlier replies' attachments), so "flag each gap once" is enforced here, not left to the model.
@@ -130,8 +133,10 @@ async function brandState(ctx: Ctx, brandId: string, members: Member[], raised: 
         .map((q) => `${q.title} ${q.detail}`)
         .join("; ")}.`;
   const fields = BRIEF_FIELDS.map((k) => `${k}: ${formatValue(brief.fields[k]) || "(empty)"}`).join("\n");
+  // Long descriptions and links would bloat every turn; list_products has the full record.
+  const clip = (line: string) => (line.length > PRODUCT_LINE_MAX ? `${line.slice(0, PRODUCT_LINE_MAX)}… (more in list_products)` : line);
   const productLines = products.length
-    ? products.map((p) => `- ${describeProduct(p)} [${p.id}]`).join("\n")
+    ? products.map((p) => `- ${clip(describeProduct(p))} [${p.id}]`).join("\n")
     : "(none saved yet)";
   const jobLines = jobs.length
     ? jobs.map((j) => `- ${j.title} [${j.id}] ${j.status}${j.priceCents ? ` $${j.priceCents / 100}` : ""}`).join("\n")

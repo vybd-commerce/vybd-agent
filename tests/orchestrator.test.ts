@@ -2,7 +2,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { db, schema, sql } from "@/db";
-import { mentionsGap, runChatTurn, type ChatEvent } from "@/lib/agent/orchestrator";
+import { mentionsGap, PRODUCT_LINE_MAX, runChatTurn, type ChatEvent } from "@/lib/agent/orchestrator";
 import { streamCompletion } from "@/lib/openrouter";
 import { createBrand } from "@/lib/services/brands";
 import { appendMessage, ensureConversation } from "@/lib/services/conversations";
@@ -267,4 +267,10 @@ it("lists the brand's saved products in brand_state with their ids", async () =>
   expect(await turn()).toContain("Products:\n(none saved yet)");
   const oil = await upsertProduct(ctx, brand.id, { name: "Scalp oil", materials: "Jojoba", targetMoq: 500 });
   expect(await turn()).toContain(`Products:\n- Scalp oil — materials: Jojoba; MOQ 500 units [${oil.id}]\n`);
+
+  // A long record is clipped there; list_products has the rest.
+  await upsertProduct(ctx, brand.id, { productId: oil.id, description: "x".repeat(2000) });
+  const line = (await turn()).split("\n").find((l) => l.includes(oil.id))!;
+  expect(line).toContain("… (more in list_products)");
+  expect(line.length).toBeLessThan(PRODUCT_LINE_MAX + 80);
 });

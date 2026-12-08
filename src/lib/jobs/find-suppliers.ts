@@ -61,10 +61,14 @@ export const findSuppliers: JobTypeDef<SuppliersSpec, SuppliersResult> = {
   },
   withProducts: (spec, products) => ({
     ...spec,
-    products: spec.products.map((line) => {
-      const saved = products.find((p) => p.name.toLowerCase() === line.trim().toLowerCase());
-      return saved ? describeProduct(saved) : line;
-    }),
+    products: [
+      ...new Set(
+        spec.products.map((line) => {
+          const saved = products.find((p) => p.name.toLowerCase() === line.trim().toLowerCase());
+          return saved ? describeProduct(saved) : line;
+        }),
+      ),
+    ],
   }),
   quote: () => PRICES.find_suppliers,
   steps: [

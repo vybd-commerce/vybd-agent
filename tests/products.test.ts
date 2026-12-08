@@ -5,7 +5,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { eq } from "drizzle-orm";
 import { db, schema, sql } from "@/db";
 import { createMcpServer } from "@/lib/mcp/server";
-import { describeProduct, MAX_PRODUCTS } from "@/lib/products";
+import { describeProduct, MAX_PRODUCTS, toCents } from "@/lib/products";
 import { ALL_SCOPES, type Scope } from "@/lib/scopes";
 import { createBrand } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
@@ -53,6 +53,10 @@ const oil = {
   targetRetailPrice: 28,
   referenceLinks: ["https://example.com/oil"],
 };
+
+it("converts dollars to cents without float drift", () => {
+  expect([toCents(1.005), toCents(4.5), toCents(0.29), toCents(19.99), toCents(0)]).toEqual([101, 450, 29, 1999, 0]);
+});
 
 describe("products service", () => {
   it("creates a product, stores money in cents and reads it back in dollars", async () => {
@@ -118,7 +122,7 @@ describe("products service", () => {
     await expect(upsertProduct(owner, brandId, { name: "X", targetMoq: 2.5 })).rejects.toThrow();
     await expect(upsertProduct(owner, brandId, { name: "X", referenceLinks: ["javascript:alert(1)"] })).rejects.toThrow();
     await expect(upsertProduct(owner, brandId, { name: "X", referenceLinks: ["ftp://example.com/x"] })).rejects.toThrow();
-    await expect(upsertProduct(owner, brandId, { description: "no name" })).rejects.toThrow("needs a name");
+    await expect(upsertProduct(owner, brandId, { description: "no name" })).rejects.toThrow("Pass productId");
     expect(await listProducts(owner, brandId)).toHaveLength(0);
   });
 
@@ -205,6 +209,9 @@ describe("find_suppliers specs", () => {
     await upsertProduct(owner, brandId, { name: "Serum" });
     const job = await quoteJob(member, brandId, "find_suppliers", { products: ["scalp oil 50ml", "Shampoo bar"], moq: "200 units" });
     expect(job.spec).toMatchObject({ products: [describeProduct(p), "Shampoo bar"], moq: "200 units" });
+    // Naming one product twice yields one line.
+    const twice = await quoteJob(member, brandId, "find_suppliers", { products: ["Serum", "serum "] });
+    expect(twice.spec.products).toEqual(["Serum"]);
   });
 });
 

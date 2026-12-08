@@ -45,7 +45,8 @@ export type ProductView = {
   updatedAt: Date;
 };
 
-export const toCents = (usd: number) => Math.round(usd * 100);
+// EPSILON keeps halves like 1.005 (stored as 1.00499…) rounding up.
+export const toCents = (usd: number) => Math.round((usd + Number.EPSILON) * 100);
 
 export function formatUsd(usd: number) {
   return `$${usd.toFixed(2).replace(/\.00$/, "")}`;
