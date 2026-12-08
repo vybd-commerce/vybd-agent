@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { BRIEF_LABELS, briefFieldsSchema } from "@/lib/brief";
 import { builder, builderEnabled, RUN_STEPS } from "@/lib/builder/client";
-import { InvalidStateError } from "@/lib/services/context";
-import { ensureBuilderBrand } from "@/lib/services/builder-sync";
+import { InvalidStateError, NotFoundError } from "@/lib/services/context";
+import { BuilderOwnershipPendingError, ensureBuilderBrand, type BuilderLink } from "@/lib/services/builder-sync";
 import { PRICES } from "./prices";
 import type { JobTypeDef } from "./types";
 
@@ -39,10 +39,35 @@ export const researchResultSchema = z.object({
 export type ResearchResult = z.infer<typeof researchResultSchema>;
 
 async function runResearch(brandId: string, progress: (step: string, note: string) => Promise<void>): Promise<ResearchResult> {
-  const { actAs, builderBrandId } = await ensureBuilderBrand(brandId);
-  let run = await builder().submitRun(actAs, builderBrandId);
-  const reported = new Set<string>();
   const deadline = Date.now() + MAX_WAIT_MS;
+  const wait = () => new Promise((resolve) => setTimeout(resolve, Number(process.env.BUILDER_POLL_MS ?? 5000)));
+
+  async function currentLink(): Promise<BuilderLink> {
+    while (true) {
+      try {
+        return await ensureBuilderBrand(brandId);
+      } catch (err) {
+        if (!(err instanceof BuilderOwnershipPendingError) || Date.now() >= deadline) throw err;
+        await wait();
+      }
+    }
+  }
+
+  async function asOwner<T>(work: (link: BuilderLink) => Promise<T>): Promise<T> {
+    const link = await currentLink();
+    try {
+      return await work(link);
+    } catch (err) {
+      // Builder can finish the handoff between loading the local owner and making the request.
+      if (!(err instanceof NotFoundError)) throw err;
+      const next = await currentLink();
+      if (next.actAs === link.actAs) throw err;
+      return work(next);
+    }
+  }
+
+  let run = await asOwner(({ actAs, builderBrandId }) => builder().submitRun(actAs, builderBrandId));
+  const reported = new Set<string>();
   while (true) {
     for (const step of run.completedSteps) {
       if (reported.has(step)) continue;
@@ -54,12 +79,12 @@ async function runResearch(brandId: string, progress: (step: string, note: strin
       throw new Error(`Brand Builder run ${run.id} ${run.status}${run.error ? `: ${run.error}` : ""}`);
     }
     if (Date.now() > deadline) throw new Error(`Brand Builder run ${run.id} still ${run.status} after 45 minutes`);
-    await new Promise((r) => setTimeout(r, Number(process.env.BUILDER_POLL_MS ?? 5000)));
-    run = await builder().getRun(actAs, run.id);
+    await wait();
+    run = await asOwner(({ actAs }) => builder().getRun(actAs, run.id));
   }
   const [reportMd, proposals] = await Promise.all([
-    builder().getReport(actAs, run.id),
-    builder().listProposals(actAs, builderBrandId, run.id),
+    asOwner(({ actAs }) => builder().getReport(actAs, run.id)),
+    asOwner(({ actAs, builderBrandId }) => builder().listProposals(actAs, builderBrandId, run.id)),
   ]);
   return {
     builderRunId: run.id,

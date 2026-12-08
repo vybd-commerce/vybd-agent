@@ -1,3 +1,4 @@
+import { builderTransferEnabled } from "@/lib/builder/client";
 import type { AutopilotView } from "@/lib/autopilot";
 import type { Ctx } from "./context";
 import { getMemberBrand, listMembers, memberName } from "./brands";
@@ -45,7 +46,8 @@ export async function getBrandState(ctx: Ctx, brandId: string) {
     // The viewer's own role decides which controls show (approve, share settings, reset invite).
     viewerId: ctx.userId,
     viewerRole: currentBrand.ownerId === ctx.userId ? ("owner" as const) : ("member" as const),
-    builderLinked: currentBrand.builderBrandId !== null,
+    ownershipTransferAvailable: currentBrand.builderBrandId === null || builderTransferEnabled(),
+    pendingOwnershipTargetId: currentBrand.pendingBuilderOwnership?.targetUserId ?? null,
     members: members.map((m) => ({ userId: m.userId, name: memberName(m), image: m.image, role: m.role })),
     formerMessageAuthors,
     lanes: lanes.map(({ id, title, ownerId, tasks }) => ({

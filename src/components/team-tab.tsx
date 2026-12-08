@@ -216,7 +216,7 @@ export function TeamTab({ state, onRefresh, onInvite, onLeave, refreshFailed }: 
   const [change, setChange] = useState<MembershipChange | null>(null);
   const [error, setError] = useState<string | null>(null);
   const brandId = state.brand.id;
-  const transferBlocked = change?.kind === "transfer" && state.builderLinked;
+  const transferBlocked = change?.kind === "transfer" && !state.ownershipTransferAvailable;
 
   function openChange(next: MembershipChange, button: HTMLButtonElement) {
     trigger.current = button;
@@ -270,12 +270,12 @@ export function TeamTab({ state, onRefresh, onInvite, onLeave, refreshFailed }: 
               </div>
               {isOwner && member.userId !== state.viewerId && member.role === "member" && (
                 <div className="mt-1 flex flex-wrap gap-2 pl-8">
-                  {!state.builderLinked && (
+                  {state.ownershipTransferAvailable && (!state.pendingOwnershipTargetId || state.pendingOwnershipTargetId === member.userId) && (
                     <button type="button" disabled={refreshFailed} onClick={(event) => openChange({ kind: "transfer", member }, event.currentTarget)} aria-label={`Transfer ownership to ${member.name}`} className="min-h-9 rounded-md px-1 text-[12px] font-medium text-ink-2 hover:text-accent-text disabled:opacity-50">
-                      Transfer ownership
+                      {state.pendingOwnershipTargetId === member.userId ? "Resume transfer" : "Transfer ownership"}
                     </button>
                   )}
-                  <button type="button" disabled={refreshFailed} onClick={(event) => openChange({ kind: "remove", member }, event.currentTarget)} aria-label={`Remove ${member.name}`} className="min-h-9 rounded-md px-1 text-[12px] font-medium text-danger hover:underline disabled:opacity-50">
+                  <button type="button" disabled={refreshFailed || state.pendingOwnershipTargetId === member.userId} onClick={(event) => openChange({ kind: "remove", member }, event.currentTarget)} aria-label={`Remove ${member.name}`} className="min-h-9 rounded-md px-1 text-[12px] font-medium text-danger hover:underline disabled:opacity-50">
                     Remove
                   </button>
                 </div>
@@ -283,11 +283,14 @@ export function TeamTab({ state, onRefresh, onInvite, onLeave, refreshFailed }: 
             </li>
           ))}
         </ul>
-        {isOwner && state.builderLinked && state.members.length > 1 && (
+        {isOwner && !state.ownershipTransferAvailable && state.members.length > 1 && (
           <p className="mt-2 text-[12px] text-ink-3">{BUILDER_TRANSFER_UNAVAILABLE}</p>
         )}
+        {state.pendingOwnershipTargetId && (
+          <p className="mt-2 text-[12px] text-ink-3">The ownership transfer is pending. The current owner can resume it.</p>
+        )}
         {viewer && !isOwner && (
-          <button type="button" disabled={refreshFailed} onClick={(event) => openChange({ kind: "leave" }, event.currentTarget)} className="mt-2 min-h-10 rounded-lg border border-line px-3 text-[13px] font-medium text-danger hover:bg-subtle disabled:opacity-50">
+          <button type="button" disabled={refreshFailed || state.pendingOwnershipTargetId === state.viewerId} onClick={(event) => openChange({ kind: "leave" }, event.currentTarget)} className="mt-2 min-h-10 rounded-lg border border-line px-3 text-[13px] font-medium text-danger hover:bg-subtle disabled:opacity-50">
             Leave brand
           </button>
         )}

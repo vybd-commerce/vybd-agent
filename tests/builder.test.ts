@@ -3,7 +3,8 @@ import { eq } from "drizzle-orm";
 import { db, schema, sql } from "@/db";
 import { builder, fromSections, resetFakeBuilder, toSections, type FakeBuilder } from "@/lib/builder/client";
 import { jobType } from "@/lib/jobs/registry";
-import { createBrand } from "@/lib/services/brands";
+import { createBrand, transferBrandOwnership } from "@/lib/services/brands";
+import { acceptInvite, getOrCreateInvite } from "@/lib/services/invites";
 import { getBrandBrief, updateBrandBrief } from "@/lib/services/brief";
 import type { Ctx } from "@/lib/services/context";
 import { applyProposedEdit, deliverJob, quoteJob } from "@/lib/services/jobs";
@@ -103,6 +104,27 @@ describe("brand_research job", () => {
     const brand = await createBrand(ctx, { name: "Thin" });
     await updateBrandBrief(ctx, brand.id, { oneLiner: "x" }, "chat");
     await expect(quoteJob(ctx, brand.id, "brand_research")).rejects.toThrow(/Missing: Customer, Problem/);
+  });
+
+  it("continues an existing research run after ownership changes", async () => {
+    const brand = await createBrand(ctx, { name: "Transfer during research" });
+    const [user] = await db.insert(schema.users).values({ email: `successor-${brand.id}@test.dev` }).returning();
+    const successor: Ctx = { userId: user.id, role: "user" };
+    const { token } = await getOrCreateInvite(ctx, brand.id);
+    await acceptInvite(successor, token);
+    await updateBrandBrief(ctx, brand.id, COMPLETE, "chat");
+    const read = fake.getRun.bind(fake);
+    const poll = vi.spyOn(fake, "getRun").mockImplementationOnce(async (actAs, runId) => {
+      await transferBrandOwnership(ctx, brand.id, successor.userId);
+      return read(actAs, runId);
+    });
+
+    const result = await jobType("brand_research").run!({}, {
+      brandId: brand.id, brief: COMPLETE, progress: async () => {},
+    });
+    expect(result).toMatchObject({ builderRunId: expect.any(String), reportMd: expect.any(String) });
+    expect(fake.runs.size).toBe(1);
+    expect(poll.mock.calls[0][0]).not.toBe(poll.mock.calls[1][0]);
   });
 
   it("runs in the builder, relays progress, and applies proposals there", async () => {

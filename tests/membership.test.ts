@@ -505,3 +505,62 @@ it("denies private MCP tools with an existing and a refreshed token while preser
   expect(JSON.parse(list).map(({ id }: { id: string }) => id)).not.toContain(brand.id);
   expect((await call(refreshed.access_token, "list_lanes", { brandId: brand.id })).isError).toBe(true);
 });
+
+it("resumes a linked transfer after an ambiguous response and after a local rollback", async () => {
+  const [from, to, third] = (await db.insert(schema.users).values(
+    ["Outgoing", "Incoming", "Other"].map((name) => ({ name, email: `${randomUUID()}@test.dev` })),
+  ).returning()).map(({ id, role }) => ({ userId: id, role }));
+  vi.stubEnv("BUILDER_MODE", "fake");
+  const remote = resetFakeBuilder();
+  try {
+    const brand = await createBrand(from, {});
+    const { token } = await getOrCreateInvite(from, brand.id);
+    await acceptInvite(to, token);
+    await acceptInvite(third, token);
+    const link = await ensureBuilderBrand(brand.id);
+    await remote.putBrief(link.actAs, link.builderBrandId, { oneLiner: "A durable brief" });
+    const handoff = remote.transferOwnership.bind(remote);
+    const transfer = vi.spyOn(remote, "transferOwnership").mockImplementationOnce(async (...args) => {
+      await handoff(...args);
+      throw new Error("Response dropped after Builder committed");
+    });
+
+    await expect(transferBrandOwnership(from, brand.id, to.userId)).rejects.toThrow("Retry with the same member");
+    const pending = (await getBrand(from, brand.id)).pendingBuilderOwnership;
+    expect(pending?.targetUserId).toBe(to.userId);
+    expect((await getBrand(from, brand.id)).ownerId).toBe(from.userId);
+    expect((await getBrandState(from, brand.id)).pendingOwnershipTargetId).toBe(to.userId);
+    await expect(leaveBrand(to, brand.id)).rejects.toThrow("pending ownership transfer");
+    await expect(removeBrandMember(from, brand.id, to.userId)).rejects.toThrow("pending ownership transfer");
+    await expect(transferBrandOwnership(from, brand.id, third.userId)).rejects.toThrow("pending ownership transfer");
+
+    const notify = vi.spyOn(events, "emitBrandEvent").mockRejectedValueOnce(new Error("Local commit failed"));
+    try {
+      await expect(transferBrandOwnership(from, brand.id, to.userId)).rejects.toThrow("Local commit failed");
+    } finally {
+      notify.mockRestore();
+    }
+    expect((await getBrand(from, brand.id)).pendingBuilderOwnership).toEqual(pending);
+    expect(await listMembers(brand.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ userId: from.userId, role: "owner" }),
+      expect.objectContaining({ userId: to.userId, role: "member" }),
+    ]));
+
+    await transferBrandOwnership(from, brand.id, to.userId);
+    expect(transfer.mock.calls.map(([, input]) => input.transferId)).toEqual(Array(3).fill(pending?.id));
+    expect(await getBrand(to, brand.id)).toMatchObject({
+      ownerId: to.userId,
+      builderBrandId: link.builderBrandId,
+      builderOwnerTransferId: pending?.id,
+      pendingBuilderOwnership: null,
+    });
+    const next = await ensureBuilderBrand(brand.id);
+    expect(await remote.getBrief(next.actAs, next.builderBrandId))
+      .toEqual({ version: 1, fields: { oneLiner: "A durable brief" } });
+    await expect(remote.getBrief(link.actAs, link.builderBrandId)).rejects.toMatchObject({ status: 404 });
+    await leaveBrand(from, brand.id);
+    await expect(getBrand(from, brand.id)).rejects.toMatchObject({ status: 403 });
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});

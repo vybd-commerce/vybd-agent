@@ -115,6 +115,13 @@ export const brands = pgTable(
     scoreUnlockedAt: timestamp("score_unlocked_at"),
     // The brand in the Brand Builder, owned there by the owner's builder user. Null until provisioned.
     builderBrandId: text("builder_brand_id").unique(),
+    builderOwnerTransferId: uuid("builder_owner_transfer_id"),
+    pendingBuilderOwnership: jsonb("pending_builder_ownership").$type<{
+      id: string;
+      targetUserId: string;
+      expectedBuilderOwnerId: string;
+      newBuilderOwnerId: string;
+    }>(),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [index("brands_owner_idx").on(t.ownerId)],

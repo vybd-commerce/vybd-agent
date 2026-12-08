@@ -47,7 +47,15 @@ export type BuilderRunStatus = "requested" | "approved" | "queued" | "running" |
 export type BuilderRun = { id: string; status: BuilderRunStatus; completedSteps: string[]; error: string | null };
 export type BuilderProposal = { id: string; field: BriefFieldKey; value: string | string[]; rationale: string };
 
+export type BuilderOwnershipTransfer = {
+  transferId: string;
+  previousTransferId: string | null;
+  expectedOwnerId: string;
+  newOwnerId: string;
+};
+
 export interface BuilderApi {
+  transferOwnership(brandId: string, input: BuilderOwnershipTransfer): Promise<void>;
   /** (new) POST /v1/service/users — upsert by email. */
   upsertUser(input: { email: string; name: string | null }): Promise<{ id: string }>;
   /** POST /v1/brands */
@@ -90,6 +98,10 @@ const fakeMode = () => process.env.BUILDER_MODE === "fake" || process.env.VYBD_D
 
 export function builderEnabled() {
   return fakeMode() || Boolean(process.env.BUILDER_API_URL);
+}
+
+export function builderTransferEnabled() {
+  return fakeMode() || Boolean(process.env.BUILDER_API_URL && process.env.BUILDER_OWNERSHIP_TRANSFER === "1");
 }
 
 // On globalThis so every route bundle in the dev server shares one fake.
@@ -145,6 +157,19 @@ const toRun = (r: RunOut): BuilderRun => ({
 });
 
 const httpBuilder: BuilderApi = {
+  async transferOwnership(brandId, input) {
+    const result = await call<{ owner_id: string }>("PUT", `/v1/service/brands/${brandId}/owner`, {
+      body: {
+        transfer_id: input.transferId,
+        previous_transfer_id: input.previousTransferId,
+        expected_owner_id: input.expectedOwnerId,
+        new_owner_id: input.newOwnerId,
+      },
+    });
+    if (result.owner_id !== input.newOwnerId) {
+      throw new BuilderError("Brand Builder returned an unexpected owner", 502, "unexpected_owner");
+    }
+  },
   async upsertUser({ email, name }) {
     const d = await call<{ user: { id: string } }>("POST", "/v1/service/users", { body: { email, display_name: name } });
     return { id: String(d.user.id) };
@@ -197,7 +222,7 @@ export const RUN_STEPS = ["understand", "market_scan", "customer_insight", "oppo
 
 export class FakeBuilder implements BuilderApi {
   users = new Map<string, string>(); // email -> id
-  brands = new Map<string, { owner: string; name: string; version: number; fields: BriefFields }>();
+  brands = new Map<string, { owner: string; ownerTransferId?: string; name: string; version: number; fields: BriefFields }>();
   runs = new Map<string, { brandId: string; polls: number }>();
   proposals = new Map<string, BuilderProposal & { brandId: string; runId: string; status: string }>();
   private seq = 0;
@@ -237,6 +262,18 @@ export class FakeBuilder implements BuilderApi {
     this.brands.set(id, { owner: actAs, name, version: 0, fields: {} });
     this.save();
     return { id };
+  }
+  async transferOwnership(brandId: string, input: BuilderOwnershipTransfer) {
+    const brand = this.brands.get(brandId);
+    if (!brand) throw new NotFoundError("Brand not found");
+    if (brand.ownerTransferId === input.transferId && brand.owner === input.newOwnerId) return;
+    if (brand.owner !== input.expectedOwnerId || (brand.ownerTransferId ?? null) !== input.previousTransferId) {
+      throw new InvalidStateError("Brand owner changed");
+    }
+    if (![...this.users.values()].includes(input.newOwnerId)) throw new NotFoundError("New owner not found");
+    brand.owner = input.newOwnerId;
+    brand.ownerTransferId = input.transferId;
+    this.save();
   }
   async getBrief(actAs: string, brandId: string) {
     const b = this.brand(actAs, brandId);

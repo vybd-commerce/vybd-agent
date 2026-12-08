@@ -1,11 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, isNull } from "drizzle-orm";
 import { customAlphabet } from "nanoid";
 import { db, schema, type DB, type Transaction } from "@/db";
 import type { Stage } from "@/lib/types";
 import { STAGES } from "@/lib/types";
 import { type Ctx, ForbiddenError, InvalidStateError, NotFoundError } from "./context";
-import { builderEnabled } from "@/lib/builder/client";
-import { ensureBuilderBrand } from "./builder-sync";
+import { builder, builderEnabled, builderTransferEnabled } from "@/lib/builder/client";
+import { ensureBuilderBrand, ensureBuilderUser } from "./builder-sync";
 import { emitBrandEvent } from "./events";
 import { createDefaultLanes } from "./lanes";
 
@@ -108,6 +109,7 @@ export function removeBrandMember(ctx: Ctx, brandId: string, userId: string) {
   return withOwnedBrandLock(ctx, brandId, async (tx, brand) => {
     if (userId === ctx.userId) throw new InvalidStateError("Transfer ownership before leaving the brand.");
     await requireRegularMember(brand, userId, tx);
+    requireDepartureAllowed(brand, userId);
     await depart(brand.id, userId, tx);
     await tx.update(schema.invites).set({ revokedAt: new Date() })
       .where(and(eq(schema.invites.brandId, brand.id), isNull(schema.invites.revokedAt)));
@@ -119,28 +121,97 @@ export function leaveBrand(ctx: Ctx, brandId: string) {
   return withBrandLock(brandId, async (tx, brand) => {
     await requireBrandMembership(ctx, brand, tx);
     if (brand.ownerId === ctx.userId) throw new InvalidStateError("Transfer ownership before leaving the brand.");
+    requireDepartureAllowed(brand, ctx.userId);
     await depart(brand.id, ctx.userId, tx);
     await emitBrandEvent(brand.id, { type: "membership" }, tx);
   });
 }
 
-export function transferBrandOwnership(ctx: Ctx, brandId: string, userId: string) {
-  return withOwnedBrandLock(ctx, brandId, async (tx, brand) => {
+function requireDepartureAllowed(brand: Brand, userId: string) {
+  if (brand.pendingBuilderOwnership?.targetUserId === userId) {
+    throw new InvalidStateError("Finish the pending ownership transfer before this member can leave or be removed.");
+  }
+}
+
+async function changeOwner(tx: Transaction, brand: Brand, userId: string) {
+  // Backfill the prior owner's role if its membership row is missing on a legacy brand.
+  await tx.insert(schema.brandMembers).values({ brandId: brand.id, userId: brand.ownerId, role: "member" })
+    .onConflictDoUpdate({
+      target: [schema.brandMembers.brandId, schema.brandMembers.userId],
+      set: { role: "member" },
+    });
+  await tx.update(schema.brandMembers).set({ role: "owner" })
+    .where(and(eq(schema.brandMembers.brandId, brand.id), eq(schema.brandMembers.userId, userId)));
+  await tx.update(schema.brands).set({
+    ownerId: userId,
+    ...(brand.pendingBuilderOwnership && {
+      builderOwnerTransferId: brand.pendingBuilderOwnership.id,
+      pendingBuilderOwnership: null,
+    }),
+  }).where(eq(schema.brands.id, brand.id));
+  await emitBrandEvent(brand.id, { type: "membership" }, tx);
+}
+
+export async function transferBrandOwnership(ctx: Ctx, brandId: string, userId: string) {
+  const transferId = await withOwnedBrandLock(ctx, brandId, async (tx, brand) => {
     if (userId === ctx.userId) throw new InvalidStateError("Choose another member to become the owner.");
     await requireRegularMember(brand, userId, tx);
-    if (brand.builderBrandId) {
+    if (!brand.builderBrandId) {
+      await changeOwner(tx, brand, userId);
+      return null;
+    }
+    if (!builderTransferEnabled()) {
       throw new InvalidStateError("Ownership transfer is unavailable for brands linked to Brand Builder.");
     }
-    // Backfill the prior owner's role if a legacy brand is missing its owner membership row.
-    await tx.insert(schema.brandMembers).values({ brandId: brand.id, userId: ctx.userId, role: "member" })
-      .onConflictDoUpdate({
-        target: [schema.brandMembers.brandId, schema.brandMembers.userId],
-        set: { role: "member" },
-      });
-    await tx.update(schema.brandMembers).set({ role: "owner" })
-      .where(and(eq(schema.brandMembers.brandId, brand.id), eq(schema.brandMembers.userId, userId)));
-    await tx.update(schema.brands).set({ ownerId: userId }).where(eq(schema.brands.id, brand.id));
+    if (brand.pendingBuilderOwnership) {
+      if (brand.pendingBuilderOwnership.targetUserId !== userId) {
+        throw new InvalidStateError("Finish the pending ownership transfer before choosing another member.");
+      }
+      return brand.pendingBuilderOwnership.id;
+    }
+
+    const owner = await tx.query.users.findFirst({ where: eq(schema.users.id, brand.ownerId) });
+    if (!owner?.builderUserId) throw new InvalidStateError("The current owner's Brand Builder account is missing.");
+    const newBuilderOwnerId = await ensureBuilderUser(userId, tx);
+    if (newBuilderOwnerId === owner.builderUserId) {
+      throw new InvalidStateError("Choose a member with a different Brand Builder account.");
+    }
+    const id = randomUUID();
+    await tx.update(schema.brands).set({
+      pendingBuilderOwnership: {
+        id,
+        targetUserId: userId,
+        expectedBuilderOwnerId: owner.builderUserId,
+        newBuilderOwnerId,
+      },
+    }).where(eq(schema.brands.id, brand.id));
     await emitBrandEvent(brand.id, { type: "membership" }, tx);
+    return id;
+  });
+  if (!transferId) return;
+
+  // Commit the intent before calling Builder. A lost response or a failed local commit can
+  // then resume the same operation without creating another brand or moving ownership twice.
+  await withBrandLock(brandId, async (tx, brand) => {
+    if (brand.ownerId === userId && brand.builderOwnerTransferId === transferId) return;
+    requireBrandOwner(ctx, brand);
+    const pending = brand.pendingBuilderOwnership;
+    if (!brand.builderBrandId || pending?.id !== transferId) {
+      throw new InvalidStateError("The pending ownership transfer changed. Refresh the team and try again.");
+    }
+    await requireRegularMember(brand, userId, tx);
+    try {
+      await builder().transferOwnership(brand.builderBrandId, {
+        transferId,
+        previousTransferId: brand.builderOwnerTransferId,
+        expectedOwnerId: pending.expectedBuilderOwnerId,
+        newOwnerId: pending.newBuilderOwnerId,
+      });
+    } catch (cause) {
+      console.error("[builder] ownership transfer pending", { brandId, transferId, cause });
+      throw new InvalidStateError("Brand Builder could not confirm the transfer. Retry with the same member.");
+    }
+    await changeOwner(tx, brand, userId);
   });
 }
 

@@ -1,5 +1,5 @@
 import { and, desc, eq, isNull } from "drizzle-orm";
-import { db, schema } from "@/db";
+import { db, schema, type Transaction } from "@/db";
 import { type BriefFields, isFilled } from "@/lib/brief";
 import { builder, builderEnabled } from "@/lib/builder/client";
 import { InvalidStateError, NotFoundError, type Ctx } from "./context";
@@ -12,20 +12,26 @@ import { emitBrandEvent } from "./events";
  * fallback while the builder is down). Everything here is a no-op when the builder isn't configured.
  */
 
+export class BuilderOwnershipPendingError extends InvalidStateError {}
+
 export type BuilderLink = { builderBrandId: string; actAs: string };
+
+/** Provision a Builder account using the same identity for setup and ownership handoffs. */
+export async function ensureBuilderUser(userId: string, connection: typeof db | Transaction = db) {
+  const user = await connection.query.users.findFirst({ where: eq(schema.users.id, userId) });
+  if (!user) throw new NotFoundError("User not found");
+  if (user.builderUserId) return user.builderUserId;
+  const { id } = await builder().upsertUser({ email: user.email ?? `${user.id}@users.vybd.ai`, name: user.name });
+  await connection.update(schema.users).set({ builderUserId: id }).where(eq(schema.users.id, user.id));
+  return id;
+}
 
 /** Builder user for the brand owner and the builder brand, created on first use. */
 export async function ensureBuilderBrand(brandId: string): Promise<BuilderLink> {
   const brand = await db.query.brands.findFirst({ where: eq(schema.brands.id, brandId) });
   if (!brand) throw new NotFoundError("Brand not found");
-  const owner = await db.query.users.findFirst({ where: eq(schema.users.id, brand.ownerId) });
-  if (!owner) throw new NotFoundError("Owner not found");
-
-  let actAs = owner.builderUserId;
-  if (!actAs) {
-    actAs = (await builder().upsertUser({ email: owner.email ?? `${owner.id}@users.vybd.ai`, name: owner.name })).id;
-    await db.update(schema.users).set({ builderUserId: actAs }).where(eq(schema.users.id, owner.id));
-  }
+  if (brand.pendingBuilderOwnership) throw new BuilderOwnershipPendingError("Brand Builder ownership transfer is pending.");
+  const actAs = await ensureBuilderUser(brand.ownerId);
   if (brand.builderBrandId) return { builderBrandId: brand.builderBrandId, actAs };
 
   const { id } = await builder().createBrand(actAs, brand.name);
