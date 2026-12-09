@@ -84,16 +84,18 @@ describe("hybrid job drafts", () => {
     try {
       const { job } = await approveJob(founder, quoted.id);
       expect(job.status).toBe("in_progress");
-      // Demo mode runs the agent in-process without awaiting it; wait for the draft.
-      let draft: unknown = null;
-      for (let i = 0; i < 50 && !draft; i++) {
+      // Demo mode runs the agent without awaiting it. The draft is saved, then the note is logged:
+      // wait for the note so both are in place.
+      const READY = "Agent draft ready for operator review";
+      let seen = await getJob(operator, quoted.id);
+      for (let i = 0; i < 50 && !seen.events.some((e) => e.payload.note === READY); i++) {
         await new Promise((r) => setTimeout(r, 50));
-        draft = (await getJob(operator, quoted.id)).agentDraft;
+        seen = await getJob(operator, quoted.id);
       }
-      expect(draft).toEqual(DRAFT);
-      const notes = (await getJob(operator, quoted.id)).events.map((e) => e.payload.note);
+      expect(seen.agentDraft).toEqual(DRAFT);
+      const notes = seen.events.map((e) => e.payload.note);
+      expect(notes).toContain(READY);
       expect(notes).toContain("Ops notified");
-      expect(notes).toContain("Agent draft ready for operator review");
     } finally {
       delete process.env.VYBD_DEMO;
       delete process.env.BETA_FREE_JOBS;
