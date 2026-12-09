@@ -71,7 +71,12 @@ export default async function OpsQueue({ searchParams }: PageProps<"/ops">) {
                     {j.brandName}
                     <span className="block text-[12px] text-ink-3">{j.ownerEmail}</span>
                   </td>
-                  <td className="py-2.5">{STATUS_LABEL[j.status]}</td>
+                  <td className="py-2.5">
+                    {STATUS_LABEL[j.status]}
+                    {j.fulfiller === "hybrid" && j.status === "in_progress" && (
+                      <span className="block text-[12px] text-ink-3">{j.agentDraft ? "Agent draft ready to review" : "Agent drafting"}</span>
+                    )}
+                  </td>
                   <td className="py-2.5 text-ink-2">{j.operatorId ? (j.operatorId === ctx.userId ? "You" : "Claimed") : "Unclaimed"}</td>
                   <td className="py-2.5 font-mono text-[12px]">{formatPrice(j.priceCents)}</td>
                   <td className="py-2.5 font-mono text-[12px] text-ink-3">{j.updatedAt.toISOString().slice(0, 16).replace("T", " ")}</td>

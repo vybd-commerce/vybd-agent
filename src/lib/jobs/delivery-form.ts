@@ -48,14 +48,20 @@ export function prefill(form: DeliveryForm, existing: Obj): { items: Item[]; ext
   return { items, extras };
 }
 
-/** The result to deliver: what the form shows, laid over what it was prefilled from. A cleared field is removed. */
+/** The result to deliver: what the form shows, laid over what it was prefilled from. A cleared extra field or number is removed. */
 export function buildResult(form: DeliveryForm, existing: Obj, items: Item[], extras: Row): Obj {
   const result: Obj = {
     ...structuredClone(existing),
-    [form.listKey]: items.map((r) => ({
-      ...structuredClone(r.base),
-      ...Object.fromEntries(form.itemFields.map((f) => [f.key, coerce(f, r.values[f.key] ?? "")])),
-    })),
+    [form.listKey]: items.map((r) => {
+      const item: Obj = structuredClone(r.base);
+      for (const f of form.itemFields) {
+        const v = coerce(f, r.values[f.key] ?? "");
+        // A cleared number is omitted, not null (z.coerce.number() would read null as 0).
+        if (v !== null) item[f.key] = v;
+        else delete item[f.key];
+      }
+      return item;
+    }),
   };
   for (const f of form.extraFields) {
     const v = coerce(f, extras[f.key] ?? "");

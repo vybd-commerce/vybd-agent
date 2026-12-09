@@ -5,7 +5,7 @@ import { runJob } from "@/lib/jobs/runner";
 import type { JobTypeDef } from "@/lib/jobs/types";
 import { createBrand } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
-import { getJob, listJobs, operatorDeliver } from "@/lib/services/jobs";
+import { approveJob, getJob, listJobs, operatorDeliver, quoteJob, saveAgentDraft } from "@/lib/services/jobs";
 
 // No job type is hybrid yet, so register one: find_suppliers' schemas, drafted by an agent.
 const supplier = (name: string) => ({
@@ -74,5 +74,44 @@ describe("hybrid job drafts", () => {
     const result = (await getJob(founder, job.id)).result as typeof DRAFT;
     expect(result.suppliers[0].unitPrice).toBe("$4.50");
     expect(result.suppliers[1]).toMatchObject(DRAFT.suppliers[1]);
+  });
+
+  it("starts the agent when a quoted hybrid job is approved", async () => {
+    const brand = await createBrand(founder, { name: "Saltmarsh" });
+    const quoted = await quoteJob(founder, brand.id, "test_hybrid");
+    process.env.VYBD_DEMO = "1";
+    process.env.BETA_FREE_JOBS = "1";
+    try {
+      const { job } = await approveJob(founder, quoted.id);
+      expect(job.status).toBe("in_progress");
+      // Demo mode runs the agent in-process without awaiting it; wait for the draft.
+      let draft: unknown = null;
+      for (let i = 0; i < 50 && !draft; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        draft = (await getJob(operator, quoted.id)).agentDraft;
+      }
+      expect(draft).toEqual(DRAFT);
+      const notes = (await getJob(operator, quoted.id)).events.map((e) => e.payload.note);
+      expect(notes).toContain("Ops notified");
+      expect(notes).toContain("Agent draft ready for operator review");
+    } finally {
+      delete process.env.VYBD_DEMO;
+      delete process.env.BETA_FREE_JOBS;
+    }
+  });
+
+  it("drops a draft that finishes after the job was closed", async () => {
+    const brand = await createBrand(founder, { name: "Lateleaf" });
+    const [job] = await db
+      .insert(schema.jobs)
+      .values({ brandId: brand.id, type: "test_hybrid", spec: {}, status: "in_progress", fulfiller: "hybrid" })
+      .returning();
+    await operatorDeliver(operator, job.id, DRAFT);
+
+    expect(await saveAgentDraft(job.id, { suppliers: [] })).toBe(false);
+    const after = await getJob(operator, job.id);
+    expect(after.status).toBe("delivered");
+    expect(after.agentDraft).toBeNull();
+    expect(after.events.some((e) => e.payload.note === "Agent draft ready for operator review")).toBe(false);
   });
 });

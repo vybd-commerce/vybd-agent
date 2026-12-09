@@ -18,8 +18,8 @@ export async function runJob(job: Job) {
     });
     if (def.fulfiller === "hybrid") {
       // Agent drafted it; an operator reviews and delivers from the ops console.
-      await saveAgentDraft(job.id, result as Record<string, unknown>);
-      console.log(`[ops] ${def.title} ${job.id} has an agent draft awaiting review`);
+      const saved = await saveAgentDraft(job.id, result as Record<string, unknown>);
+      console.log(saved ? `[ops] ${def.title} ${job.id} has an agent draft awaiting review` : `[worker] ${job.id} closed before its draft finished; draft dropped`);
       return;
     }
     await deliverJob(job.id, result, "agent");

@@ -52,9 +52,17 @@ describe("delivery form prefill from an agent draft", () => {
     expect(result.summary).toBeUndefined();
   });
 
+  it("omits a cleared number in an item instead of sending null", () => {
+    const { items, extras } = prefill(form, draft);
+    items[0].values.price = "";
+    const result = buildResult(form, draft, items, extras) as { items: Record<string, unknown>[] };
+    expect(result.items[0]).toEqual({ name: "A", source: "https://a.example" });
+    expect("price" in result.items[0]).toBe(false);
+  });
+
   it("starts empty with no draft", () => {
     const { items, extras } = prefill(form, {});
     expect(items).toHaveLength(2);
-    expect(buildResult(form, {}, items, extras)).toEqual({ items: [{ name: "", price: null }, { name: "", price: null }] });
+    expect(buildResult(form, {}, items, extras)).toEqual({ items: [{ name: "" }, { name: "" }] });
   });
 });

@@ -207,11 +207,14 @@ async function startJob(jobId: string) {
     // Notify ops. A real deployment would page/email; the ops console listens on the ops channel.
     console.log(`[ops] New ${def.title} job ${job.id} needs an operator: ${appUrl()}/ops/jobs/${job.id}`);
     await addEvent(jobId, "progress", { note: "Ops notified" }, "system");
-  } else if (demoMode()) {
+  }
+  // Operator-only jobs stop here; agent and hybrid jobs also need the agent to run.
+  if (def.fulfiller === "operator") return job;
+  if (demoMode()) {
     // Demo: no worker process; run in this one. Claimed first so a stray worker skips it.
     await db.update(schema.jobs).set({ agentClaimedAt: new Date() }).where(eq(schema.jobs.id, jobId));
     void import("@/lib/jobs/runner").then((m) => m.runJob(job));
-  } else if (def.researchTask && hostResearch()) {
+  } else if (def.fulfiller === "agent" && def.researchTask && hostResearch()) {
     // Claimed so the worker skips it; the founder's assistant picks it up over MCP.
     await db.update(schema.jobs).set({ agentClaimedAt: new Date(), hostRun: true }).where(eq(schema.jobs.id, jobId));
     await addEvent(jobId, "progress", { note: "Waiting for your assistant (Claude or Codex) to run the research" }, "system");
@@ -403,8 +406,15 @@ export async function claimNextAgentJob(): Promise<Job | null> {
 
 /** A hybrid job's agent finished its draft. Keep it for the operator, who reviews and delivers. */
 export async function saveAgentDraft(jobId: string, draft: Record<string, unknown>) {
-  await db.update(schema.jobs).set({ agentDraft: draft, updatedAt: new Date() }).where(eq(schema.jobs.id, jobId));
+  // Only while the job is still open: an operator may have delivered, failed or cancelled it meanwhile.
+  const saved = await db
+    .update(schema.jobs)
+    .set({ agentDraft: draft, updatedAt: new Date() })
+    .where(and(eq(schema.jobs.id, jobId), eq(schema.jobs.status, "in_progress")))
+    .returning({ id: schema.jobs.id });
+  if (!saved.length) return false;
   await addAgentProgress(jobId, "", "Agent draft ready for operator review");
+  return true;
 }
 
 export async function addAgentProgress(jobId: string, step: string, note: string) {
