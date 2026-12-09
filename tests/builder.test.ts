@@ -156,6 +156,24 @@ describe("http client", () => {
     process.env.BUILDER_MODE = "fake";
   });
 
+  it("preserves handoff rejection codes and distinguishes an unstructured 404", async () => {
+    vi.stubEnv("BUILDER_MODE", "");
+    vi.stubEnv("BUILDER_API_URL", "http://builder.test");
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({
+        ok: false, errors: [{ code: "owner_changed", message: "Brand owner changed" }],
+      }, { status: 409 }))
+      .mockResolvedValueOnce(new Response("Not found", { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const input = { transferId: "transfer", previousTransferId: null, expectedOwnerId: "old", newOwnerId: "new" };
+    try {
+      await expect(builder().transferOwnership("brand", input)).rejects.toMatchObject({ status: 409, code: "owner_changed" });
+      await expect(builder().transferOwnership("brand", input)).rejects.toMatchObject({ status: 404, code: "unknown" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("unwraps the envelope, sends the service token and act-as, and maps errors", async () => {
     delete process.env.BUILDER_MODE;
     process.env.BUILDER_API_URL = "http://builder.test/";

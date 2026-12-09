@@ -122,7 +122,7 @@ export function resetFakeBuilder() {
 
 type Envelope<T> = { ok: boolean; data: T; errors?: { code: string; message: string }[] };
 
-async function call<T>(method: string, path: string, opts: { actAs?: string; body?: unknown } = {}): Promise<T> {
+async function call<T>(method: string, path: string, opts: { actAs?: string; body?: unknown; preserveErrorCode?: boolean } = {}): Promise<T> {
   const base = process.env.BUILDER_API_URL!.replace(/\/$/, "");
   let res: Response;
   try {
@@ -143,8 +143,10 @@ async function call<T>(method: string, path: string, opts: { actAs?: string; bod
   if (res.ok && env?.ok) return env.data;
   const e = env?.errors?.[0];
   const message = e?.message ?? `Brand Builder ${method} ${path} failed (${res.status})`;
-  if (res.status === 404) throw new NotFoundError(message);
-  if (res.status === 409) throw new InvalidStateError(message);
+  if (!opts.preserveErrorCode) {
+    if (res.status === 404) throw new NotFoundError(message);
+    if (res.status === 409) throw new InvalidStateError(message);
+  }
   throw new BuilderError(message, res.status, e?.code ?? "unknown");
 }
 
@@ -159,6 +161,7 @@ const toRun = (r: RunOut): BuilderRun => ({
 const httpBuilder: BuilderApi = {
   async transferOwnership(brandId, input) {
     const result = await call<{ owner_id: string }>("PUT", `/v1/service/brands/${brandId}/owner`, {
+      preserveErrorCode: true,
       body: {
         transfer_id: input.transferId,
         previous_transfer_id: input.previousTransferId,
@@ -265,12 +268,12 @@ export class FakeBuilder implements BuilderApi {
   }
   async transferOwnership(brandId: string, input: BuilderOwnershipTransfer) {
     const brand = this.brands.get(brandId);
-    if (!brand) throw new NotFoundError("Brand not found");
+    if (!brand) throw new BuilderError("Brand not found", 404, "not_found");
     if (brand.ownerTransferId === input.transferId && brand.owner === input.newOwnerId) return;
     if (brand.owner !== input.expectedOwnerId || (brand.ownerTransferId ?? null) !== input.previousTransferId) {
-      throw new InvalidStateError("Brand owner changed");
+      throw new BuilderError("Brand owner changed", 409, "owner_changed");
     }
-    if (![...this.users.values()].includes(input.newOwnerId)) throw new NotFoundError("New owner not found");
+    if (![...this.users.values()].includes(input.newOwnerId)) throw new BuilderError("New owner not found", 404, "not_found");
     brand.owner = input.newOwnerId;
     brand.ownerTransferId = input.transferId;
     this.save();

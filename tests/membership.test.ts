@@ -12,7 +12,7 @@ import { POST as postMcp } from "@/app/api/mcp/route";
 import { TeamTab } from "@/components/team-tab";
 import { db, listenSql, schema, sql } from "@/db";
 import * as orchestrator from "@/lib/agent/orchestrator";
-import { resetFakeBuilder } from "@/lib/builder/client";
+import { BuilderError, resetFakeBuilder } from "@/lib/builder/client";
 import { jobType } from "@/lib/jobs/registry";
 import { createAuthCode, exchangeToken, registerClient } from "@/lib/oauth";
 import { getCtx, requireCtx } from "@/lib/session";
@@ -504,6 +504,91 @@ it("denies private MCP tools with an existing and a refreshed token while preser
   expect(JSON.parse(list).map(({ id }: { id: string }) => id)).toContain(other.id);
   expect(JSON.parse(list).map(({ id }: { id: string }) => id)).not.toContain(brand.id);
   expect((await call(refreshed.access_token, "list_lanes", { brandId: brand.id })).isError).toBe(true);
+});
+
+it("keeps lane writes and concurrent retries moving while Builder calls are in flight", async () => {
+  const [from, to] = (await db.insert(schema.users).values(
+    ["Outgoing", "Incoming"].map((name) => ({ name, email: `${randomUUID()}@test.dev` })),
+  ).returning()).map(({ id, role }) => ({ userId: id, role }));
+  vi.stubEnv("BUILDER_MODE", "fake");
+  const remote = resetFakeBuilder();
+  const provisioning = operationGate();
+  const handoff = operationGate();
+  let transfer: Promise<void> | undefined;
+  try {
+    const brand = await createBrand(from, {});
+    const { token } = await getOrCreateInvite(from, brand.id);
+    await acceptInvite(to, token);
+    const [lane] = await listLanes(to, brand.id);
+    const upsert = remote.upsertUser.bind(remote);
+    vi.spyOn(remote, "upsertUser").mockImplementationOnce(async (input) => {
+      await provisioning.wait();
+      return upsert(input);
+    });
+    const apply = remote.transferOwnership.bind(remote);
+    const remoteTransfer = vi.spyOn(remote, "transferOwnership").mockImplementationOnce(async (...args) => {
+      await handoff.wait();
+      return apply(...args);
+    });
+
+    transfer = transferBrandOwnership(from, brand.id, to.userId);
+    await provisioning.entered;
+    let claimed = false;
+    const claim = claimLane(to, lane.id).then(() => { claimed = true; });
+    await expect.poll(() => claimed, { timeout: 1000 }).toBe(true);
+    await claim;
+
+    provisioning.resume();
+    await handoff.entered;
+    let taskAdded = false;
+    const task = addLaneTask(to, lane.id, "Work continues").then(() => { taskAdded = true; });
+    await expect.poll(() => taskAdded, { timeout: 1000 }).toBe(true);
+    await task;
+    await transferBrandOwnership(from, brand.id, to.userId);
+
+    handoff.resume();
+    await transfer;
+    expect(remoteTransfer).toHaveBeenCalledTimes(2);
+    expect(remoteTransfer.mock.calls[0][1].transferId).toBe(remoteTransfer.mock.calls[1][1].transferId);
+    expect((await getBrand(to, brand.id)).ownerId).toBe(to.userId);
+  } finally {
+    provisioning.resume();
+    handoff.resume();
+    await transfer?.catch(() => {});
+    vi.unstubAllEnvs();
+  }
+});
+
+it.each([
+  [404, "not_found"],
+  [409, "owner_changed"],
+] as const)("clears a definitively rejected Builder handoff (%s %s)", async (status, code) => {
+  const [from, target, next] = (await db.insert(schema.users).values(
+    ["Outgoing", "Rejected", "Incoming"].map((name) => ({ name, email: `${randomUUID()}@test.dev` })),
+  ).returning()).map(({ id, role }) => ({ userId: id, role }));
+  vi.stubEnv("BUILDER_MODE", "fake");
+  const remote = resetFakeBuilder();
+  try {
+    const brand = await createBrand(from, {});
+    const { token } = await getOrCreateInvite(from, brand.id);
+    await acceptInvite(target, token);
+    await acceptInvite(next, token);
+    const transfer = vi.spyOn(remote, "transferOwnership")
+      .mockRejectedValueOnce(new BuilderError("Definitive rejection", status, code));
+
+    await expect(transferBrandOwnership(from, brand.id, target.userId)).rejects.toThrow("rejected the ownership transfer");
+    expect(await getBrand(from, brand.id)).toMatchObject({
+      ownerId: from.userId, pendingBuilderOwnership: null, builderOwnerTransferId: null,
+    });
+    const brief = await updateBrandBrief(from, brand.id, { oneLiner: "Editing still works" }, "user_edit");
+    expect(brief.fields.oneLiner).toBe("Editing still works");
+    await leaveBrand(target, brand.id);
+    await transferBrandOwnership(from, brand.id, next.userId);
+    expect(transfer.mock.calls[0][1].transferId).not.toBe(transfer.mock.calls[1][1].transferId);
+    expect((await getBrand(next, brand.id)).ownerId).toBe(next.userId);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it("resumes a linked transfer after an ambiguous response and after a local rollback", async () => {
