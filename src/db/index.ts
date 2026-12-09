@@ -36,4 +36,5 @@ export function listen(channel: string, onNotify: (payload: string) => void) {
 
 export const db = drizzle(sql, { schema });
 export type DB = typeof db;
+export type Transaction = Parameters<Parameters<DB["transaction"]>[0]>[0];
 export { schema };

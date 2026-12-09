@@ -3,6 +3,7 @@ import { z } from "zod";
 import { INTERVIEW_SCRIPT, JOBS_GUIDE } from "@/lib/agent/prompts";
 import { BRIEF_LABELS, type BriefFieldKey } from "@/lib/brief";
 import { BRAND_SCOPES, type Scope } from "@/lib/scopes";
+import { getMemberBrand } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
 import { logAgentActivity } from "@/lib/services/conversations";
 import { appUrl } from "@/lib/stripe";
@@ -154,6 +155,8 @@ export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null; sc
   const { scopes } = opts;
   const preamble = mcpPreamble(scopes);
   const has = (...needed: Scope[]) => needed.every((s) => scopes.includes(s));
+  // Connected assistants act as teammates. Operator access belongs to the ops console.
+  const teamCtx: Ctx = { userId: ctx.userId, role: "user" };
   const server = new McpServer(
     { name: "vybd", version: "1.0.0" },
     { instructions: preamble },
@@ -164,7 +167,7 @@ export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null; sc
       tool.name,
       { description: tool.description, inputSchema: tool.input },
       async (args: unknown) => {
-        const res = await runTool(tool.name, args, { ctx, surface: "mcp", scopes });
+        const res = await runTool(tool.name, args, { ctx: teamCtx, surface: "mcp", scopes });
         if (!res.ok) return { content: [{ type: "text" as const, text: res.error }], isError: true };
         const activity = "writes" in tool && tool.writes ? activityLine(tool.name, args, res.result) : null;
         if (activity) {
@@ -172,6 +175,11 @@ export function createMcpServer(ctx: Ctx, opts: { clientName?: string | null; sc
           await logAgentActivity(activity.brandId, { userId: ctx.userId, client, tool: tool.name, ...activity }).catch((err) =>
             console.error("MCP activity log failed", err),
           );
+          try {
+            await getMemberBrand(teamCtx, activity.brandId);
+          } catch {
+            return { content: [{ type: "text" as const, text: "Could not verify access to this brand" }], isError: true };
+          }
         }
         const line = res.headline ?? headline(tool.name, res.result);
         return {

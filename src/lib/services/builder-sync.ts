@@ -2,7 +2,8 @@ import { and, desc, eq, isNull } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { type BriefFields, isFilled } from "@/lib/brief";
 import { builder, builderEnabled } from "@/lib/builder/client";
-import { NotFoundError } from "./context";
+import { InvalidStateError, NotFoundError, type Ctx } from "./context";
+import { getMemberBrand } from "./brands";
 import { emitBrandEvent } from "./events";
 
 /**
@@ -11,20 +12,26 @@ import { emitBrandEvent } from "./events";
  * fallback while the builder is down). Everything here is a no-op when the builder isn't configured.
  */
 
+export class BuilderOwnershipPendingError extends InvalidStateError {}
+
 export type BuilderLink = { builderBrandId: string; actAs: string };
+
+/** Provision a Builder account using the same identity for setup and ownership handoffs. */
+export async function ensureBuilderUser(userId: string) {
+  const user = await db.query.users.findFirst({ where: eq(schema.users.id, userId) });
+  if (!user) throw new NotFoundError("User not found");
+  if (user.builderUserId) return user.builderUserId;
+  const { id } = await builder().upsertUser({ email: user.email ?? `${user.id}@users.vybd.ai`, name: user.name });
+  await db.update(schema.users).set({ builderUserId: id }).where(eq(schema.users.id, user.id));
+  return id;
+}
 
 /** Builder user for the brand owner and the builder brand, created on first use. */
 export async function ensureBuilderBrand(brandId: string): Promise<BuilderLink> {
   const brand = await db.query.brands.findFirst({ where: eq(schema.brands.id, brandId) });
   if (!brand) throw new NotFoundError("Brand not found");
-  const owner = await db.query.users.findFirst({ where: eq(schema.users.id, brand.ownerId) });
-  if (!owner) throw new NotFoundError("Owner not found");
-
-  let actAs = owner.builderUserId;
-  if (!actAs) {
-    actAs = (await builder().upsertUser({ email: owner.email ?? `${owner.id}@users.vybd.ai`, name: owner.name })).id;
-    await db.update(schema.users).set({ builderUserId: actAs }).where(eq(schema.users.id, owner.id));
-  }
+  if (brand.pendingBuilderOwnership) throw new BuilderOwnershipPendingError("Brand Builder ownership transfer is pending.");
+  const actAs = await ensureBuilderUser(brand.ownerId);
   if (brand.builderBrandId) return { builderBrandId: brand.builderBrandId, actAs };
 
   const { id } = await builder().createBrand(actAs, brand.name);
@@ -32,11 +39,14 @@ export async function ensureBuilderBrand(brandId: string): Promise<BuilderLink> 
   const [won] = await db
     .update(schema.brands)
     .set({ builderBrandId: id })
-    .where(and(eq(schema.brands.id, brandId), isNull(schema.brands.builderBrandId)))
+    .where(and(eq(schema.brands.id, brandId), eq(schema.brands.ownerId, brand.ownerId), isNull(schema.brands.builderBrandId)))
     .returning({ id: schema.brands.id });
   if (!won) {
     const linked = await db.query.brands.findFirst({ where: eq(schema.brands.id, brandId) });
-    return { builderBrandId: linked!.builderBrandId!, actAs };
+    if (!linked?.builderBrandId || linked.ownerId !== brand.ownerId) {
+      throw new InvalidStateError("Brand ownership changed during Builder setup. Try again.");
+    }
+    return { builderBrandId: linked.builderBrandId, actAs };
   }
   const link = { builderBrandId: id, actAs };
 
@@ -50,9 +60,10 @@ export async function ensureBuilderBrand(brandId: string): Promise<BuilderLink> 
 }
 
 /** Write changed fields to the builder. Cleared fields are sent empty. Returns the builder version. */
-export async function pushBrief(brandId: string, changed: BriefFields, source: string): Promise<number | null> {
+export async function pushBrief(brandId: string, changed: BriefFields, source: string, ctx?: Ctx): Promise<number | null> {
   if (!builderEnabled()) return null;
   const link = await ensureBuilderBrand(brandId);
+  if (ctx) await getMemberBrand(ctx, brandId);
   const { version } = await builder().putBrief(link.actAs, link.builderBrandId, changed, source);
   return version;
 }

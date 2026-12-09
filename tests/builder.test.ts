@@ -3,7 +3,8 @@ import { eq } from "drizzle-orm";
 import { db, schema, sql } from "@/db";
 import { builder, fromSections, resetFakeBuilder, toSections, type FakeBuilder } from "@/lib/builder/client";
 import { jobType } from "@/lib/jobs/registry";
-import { createBrand } from "@/lib/services/brands";
+import { createBrand, transferBrandOwnership } from "@/lib/services/brands";
+import { acceptInvite, getOrCreateInvite } from "@/lib/services/invites";
 import { getBrandBrief, updateBrandBrief } from "@/lib/services/brief";
 import type { Ctx } from "@/lib/services/context";
 import { applyProposedEdit, deliverJob, quoteJob } from "@/lib/services/jobs";
@@ -105,6 +106,27 @@ describe("brand_research job", () => {
     await expect(quoteJob(ctx, brand.id, "brand_research")).rejects.toThrow(/Missing: Customer, Problem/);
   });
 
+  it("continues an existing research run after ownership changes", async () => {
+    const brand = await createBrand(ctx, { name: "Transfer during research" });
+    const [user] = await db.insert(schema.users).values({ email: `successor-${brand.id}@test.dev` }).returning();
+    const successor: Ctx = { userId: user.id, role: "user" };
+    const { token } = await getOrCreateInvite(ctx, brand.id);
+    await acceptInvite(successor, token);
+    await updateBrandBrief(ctx, brand.id, COMPLETE, "chat");
+    const read = fake.getRun.bind(fake);
+    const poll = vi.spyOn(fake, "getRun").mockImplementationOnce(async (actAs, runId) => {
+      await transferBrandOwnership(ctx, brand.id, successor.userId);
+      return read(actAs, runId);
+    });
+
+    const result = await jobType("brand_research").run!({}, {
+      brandId: brand.id, brief: COMPLETE, progress: async () => {},
+    });
+    expect(result).toMatchObject({ builderRunId: expect.any(String), reportMd: expect.any(String) });
+    expect(fake.runs.size).toBe(1);
+    expect(poll.mock.calls[0][0]).not.toBe(poll.mock.calls[1][0]);
+  });
+
   it("runs in the builder, relays progress, and applies proposals there", async () => {
     const brand = await createBrand(ctx, { name: "Researched" });
     await updateBrandBrief(ctx, brand.id, COMPLETE, "chat");
@@ -132,6 +154,24 @@ describe("http client", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     process.env.BUILDER_MODE = "fake";
+  });
+
+  it("preserves handoff rejection codes and distinguishes an unstructured 404", async () => {
+    vi.stubEnv("BUILDER_MODE", "");
+    vi.stubEnv("BUILDER_API_URL", "http://builder.test");
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({
+        ok: false, errors: [{ code: "owner_changed", message: "Brand owner changed" }],
+      }, { status: 409 }))
+      .mockResolvedValueOnce(new Response("Not found", { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const input = { transferId: "transfer", previousTransferId: null, expectedOwnerId: "old", newOwnerId: "new" };
+    try {
+      await expect(builder().transferOwnership("brand", input)).rejects.toMatchObject({ status: 409, code: "owner_changed" });
+      await expect(builder().transferOwnership("brand", input)).rejects.toMatchObject({ status: 404, code: "unknown" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("unwraps the envelope, sends the service token and act-as, and maps errors", async () => {
