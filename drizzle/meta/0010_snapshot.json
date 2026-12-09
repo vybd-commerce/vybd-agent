@@ -1,5 +1,5 @@
 {
-  "id": "c9a48711-c606-4c75-be7a-2d4b35332e19",
+  "id": "a1e7a3a4-f722-4e8e-9ec6-7bfeb0e6ffa0",
   "prevId": "615925f5-bb5c-4a3a-b775-f0fa474fb51a",
   "version": "7",
   "dialect": "postgresql",
@@ -256,18 +256,6 @@
         "builder_brand_id": {
           "name": "builder_brand_id",
           "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "builder_owner_transfer_id": {
-          "name": "builder_owner_transfer_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "pending_builder_ownership": {
-          "name": "pending_builder_ownership",
-          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },
@@ -946,6 +934,12 @@
         },
         "result": {
           "name": "result",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "agent_draft": {
+          "name": "agent_draft",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false

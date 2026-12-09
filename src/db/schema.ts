@@ -274,6 +274,8 @@ export const jobs = pgTable(
     fulfiller: fulfiller("fulfiller").notNull(),
     operatorId: text("operator_id").references(() => users.id),
     result: jsonb("result").$type<Record<string, unknown>>(),
+    // A hybrid job's agent output, kept for the operator to review and deliver. Never shown to the founder.
+    agentDraft: jsonb("agent_draft").$type<Record<string, unknown>>(),
     stripeCheckoutSession: text("stripe_checkout_session"),
     stripePaymentIntent: text("stripe_payment_intent"),
     agentClaimedAt: timestamp("agent_claimed_at"),
