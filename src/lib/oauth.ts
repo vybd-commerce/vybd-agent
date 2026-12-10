@@ -244,3 +244,54 @@ export async function cleanupExpired() {
     and not exists (select 1 from oauth_codes o where o.client_id = c.id)`);
   await db.execute(sql`delete from rate_limits where window_start < now() - interval '1 day'`);
 }
+
+export type AgentId = "claude" | "claude-code" | "codex" | "chatgpt" | "cursor" | "other";
+
+export const AGENT_NAMES: Record<AgentId, string> = {
+  claude: "Claude",
+  "claude-code": "Claude Code",
+  codex: "Codex CLI",
+  chatgpt: "ChatGPT",
+  cursor: "Cursor",
+  other: "Other MCP client",
+};
+
+/** Map the client_name an MCP client sent at dynamic registration to a known agent. */
+export function agentForClientName(name: string | null | undefined): AgentId {
+  const n = (name ?? "").toLowerCase();
+  if (n.includes("claude code") || n.includes("claude-code")) return "claude-code";
+  if (n.includes("claude")) return "claude";
+  if (n.includes("codex")) return "codex";
+  if (n.includes("chatgpt") || n.includes("openai")) return "chatgpt";
+  if (n.includes("cursor")) return "cursor";
+  return "other";
+}
+
+/**
+ * Agents this user has connected: clients with a live (unrevoked, still refreshable) token.
+ * Refresh rotation writes a new row, so the newest createdAt is the last sign-in or refresh.
+ */
+export async function listConnections(userId: string) {
+  const rows = await db
+    .select({
+      clientName: schema.oauthClients.name,
+      lastSeen: sql<Date>`max(${schema.oauthTokens.createdAt})`.mapWith((v) => new Date(v)),
+    })
+    .from(schema.oauthTokens)
+    .innerJoin(schema.oauthClients, eq(schema.oauthTokens.clientId, schema.oauthClients.id))
+    .where(
+      and(
+        eq(schema.oauthTokens.userId, userId),
+        isNull(schema.oauthTokens.revokedAt),
+        gt(schema.oauthTokens.createdAt, new Date(Date.now() - REFRESH_TTL_S * 1000)),
+      ),
+    )
+    .groupBy(schema.oauthClients.name);
+  const byAgent = new Map<AgentId, { agent: AgentId; clientName: string | null; lastSeen: Date }>();
+  for (const r of rows) {
+    const agent = agentForClientName(r.clientName);
+    const prev = byAgent.get(agent);
+    if (!prev || prev.lastSeen < r.lastSeen) byAgent.set(agent, { agent, clientName: r.clientName, lastSeen: r.lastSeen });
+  }
+  return [...byAgent.values()].sort((a, b) => b.lastSeen.getTime() - a.lastSeen.getTime());
+}
