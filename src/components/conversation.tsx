@@ -232,8 +232,7 @@ function AgentMessage(props: {
 
 export function MessageList(props: {
   messages: Message[];
-  /** Everyone on the brand; teammates' messages render with their name once there is more than one. */
-  members?: Author[];
+  authors?: Author[];
   viewerId?: string;
   /** Set while an earned Autopilot run is waiting to be started; shows Start on the unlock card. */
   onStartAutopilot?: () => void;
@@ -252,8 +251,7 @@ export function MessageList(props: {
   }, [props.messages.length, props.streaming?.text, props.pendingUser, props.streaming?.jobRefs.length]);
 
   const lastAgentIdx = props.messages.findLastIndex((m) => m.role !== "user" && m.role !== "system");
-  const shared = (props.members?.length ?? 0) > 1;
-  const authors = new Map(props.members?.map((m) => [m.userId, m]));
+  const authors = new Map(props.authors?.map((m) => [m.userId, m]));
   // Join notes don't count as a turn, so they never hide the agent's chips.
   const lastIsAgent = lastAgentIdx === props.messages.findLastIndex((m) => m.role !== "system");
 
@@ -272,7 +270,7 @@ export function MessageList(props: {
             <SystemNote key={m.id} content={m.content} />
           )
         ) : m.role === "user" ? (
-          shared && m.authorId !== props.viewerId ? (
+          m.authorId && m.authorId !== props.viewerId ? (
             <MemberMessage key={m.id} content={m.content} author={m.authorId ? authors.get(m.authorId) : undefined} />
           ) : (
             <UserMessage key={m.id} content={m.content} />

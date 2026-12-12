@@ -78,6 +78,13 @@
       "when": 1796619197079,
       "tag": "0010_agent_draft",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796842985456,
+      "tag": "0011_builder_ownership_transfer",
+      "breakpoints": true
     }
   ]
 }

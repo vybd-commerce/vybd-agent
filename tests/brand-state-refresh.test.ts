@@ -14,6 +14,7 @@ describe("brand state refresh", () => {
   const onState = vi.fn();
   const onFailure = vi.fn();
   let refresher: ReturnType<typeof createBrandStateRefresher>;
+  const onAccessLost = vi.fn();
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -21,7 +22,8 @@ describe("brand state refresh", () => {
     onState.mockClear();
     onFailure.mockClear();
     vi.stubGlobal("fetch", fetchState);
-    refresher = createBrandStateRefresher("brand-a", onState, onFailure);
+    onAccessLost.mockClear();
+    refresher = createBrandStateRefresher("brand-a", onState, onFailure, onAccessLost);
   });
 
   afterEach(() => {
@@ -166,12 +168,24 @@ describe("brand state refresh", () => {
   });
 
   it("reports a non-retryable error after one read", async () => {
-    fetchState.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    fetchState.mockResolvedValueOnce(new Response(null, { status: 400 }));
     const refresh = refresher.refresh();
     await vi.runAllTimersAsync();
     await refresh;
     expect(fetchState).toHaveBeenCalledTimes(1);
     expect(onFailure).toHaveBeenCalledExactlyOnceWith(true);
+    expect(onState).not.toHaveBeenCalled();
+  });
+
+  it("stops refreshing after a denied workspace read and settles callers", async () => {
+    fetchState.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    const refresh = refresher.refresh();
+    await vi.runAllTimersAsync();
+    await refresh;
+    await refresher.refresh();
+    expect(onAccessLost).toHaveBeenCalledTimes(1);
+    expect(fetchState).toHaveBeenCalledTimes(1);
+    expect(onFailure).not.toHaveBeenCalled();
     expect(onState).not.toHaveBeenCalled();
   });
 
