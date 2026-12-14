@@ -85,6 +85,13 @@
       "when": 1796842985456,
       "tag": "0011_builder_ownership_transfer",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797234375224,
+      "tag": "0012_connected_agents",
+      "breakpoints": true
     }
   ]
 }
