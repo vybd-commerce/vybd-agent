@@ -1,52 +1,63 @@
-import { listen } from "@/db";
-import { getBrand } from "@/lib/services/brands";
-import { brandChannel } from "@/lib/services/events";
+import { watchBrandAccess } from "@/lib/services/brand-access-stream";
+import { getMemberBrand } from "@/lib/services/brands";
 import { errorResponse } from "@/lib/http";
 import { getCtx } from "@/lib/session";
 
-export const maxDuration = 300; // Capped at 300s for Vercel preview deploys; clients reconnect and catch up on "ready".
+export const maxDuration = 300; // Clients reconnect and catch up on "ready".
 
-/**
- * Live updates for one brand. Any surface (web chat, MCP, worker, ops console) that changes the brand
- * NOTIFYs its channel; this streams those notifications so the panel updates without reload.
- */
+/** Stream committed brand notifications while the viewer is on the team. */
 export async function GET(req: Request, ctx: RouteContext<"/api/brands/[id]/events">) {
   const userCtx = await getCtx();
   if (!userCtx) return new Response("Unauthorized", { status: 401 });
   const { id } = await ctx.params;
   try {
-    await getBrand(userCtx, id);
+    await getMemberBrand(userCtx, id);
   } catch (err) {
     return errorResponse(err);
   }
 
   const encoder = new TextEncoder();
-  let cleanup = () => {};
+  let stop = () => {};
   const stream = new ReadableStream({
     async start(controller) {
-      const send = (data: string) => {
-        try {
-          controller.enqueue(encoder.encode(`data: ${data}\n\n`));
-        } catch {
-          cleanup();
-        }
-      };
-      const sub = await listen(brandChannel(id), (payload) => send(payload));
-      const ping = setInterval(() => send(JSON.stringify({ type: "ping" })), 25_000);
-      cleanup = () => {
-        clearInterval(ping);
-        sub.unlisten().catch(() => {});
-      };
-      req.signal.addEventListener("abort", () => {
-        cleanup();
-        try {
-          controller.close();
-        } catch {}
-      });
-      send(JSON.stringify({ type: "ready" }));
+      let stopped = false;
+      let watcher: ReturnType<typeof watchBrandAccess> | undefined;
+      function cleanup() {
+        if (stopped) return false;
+        stopped = true;
+        req.signal.removeEventListener("abort", onAbort);
+        watcher?.close();
+        return true;
+      }
+      function onAbort() {
+        if (cleanup()) controller.close();
+      }
+      function send(payload: string) {
+        if (!stopped) controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
+      }
+      stop = cleanup;
+      req.signal.addEventListener("abort", onAbort, { once: true });
+      if (req.signal.aborted) return onAbort();
+      try {
+        watcher = watchBrandAccess(userCtx, id, {
+          onEvent: send,
+          onHeartbeat: () => send('{"type":"ping"}'),
+          onAccessLost: () => {
+            send('{"type":"access_lost"}');
+            onAbort();
+          },
+          onError: (err) => {
+            if (cleanup()) controller.error(err);
+          },
+        });
+        await watcher.ready;
+        await watcher.check(() => send('{"type":"ready"}'));
+      } catch (err) {
+        if (cleanup()) controller.error(err);
+      }
     },
     cancel() {
-      cleanup();
+      stop();
     },
   });
   return new Response(stream, {

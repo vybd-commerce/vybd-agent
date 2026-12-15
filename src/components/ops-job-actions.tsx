@@ -2,27 +2,10 @@
 
 import { useState, useTransition } from "react";
 import { claimJobAction, deliverJobAction, failJobAction, postProgressAction } from "@/app/actions";
+import { buildResult, emptyItem, prefill, type Item, type Row } from "@/lib/jobs/delivery-form";
 import type { DeliveryField, DeliveryForm, JobStep } from "@/lib/jobs/types";
 import type { JobView } from "@/lib/services/jobs";
 import { JobThread } from "./jobs-tab";
-
-type Row = Record<string, string>;
-
-function getPath(obj: unknown, path: string): unknown {
-  return path.split(".").reduce<unknown>((o, k) => (o && typeof o === "object" ? (o as Record<string, unknown>)[k] : undefined), obj);
-}
-
-function setPath(obj: Record<string, unknown>, path: string, value: unknown) {
-  const keys = path.split(".");
-  let cur = obj;
-  for (const k of keys.slice(0, -1)) cur = (cur[k] ??= {}) as Record<string, unknown>;
-  cur[keys.at(-1)!] = value;
-}
-
-function coerce(field: DeliveryField, raw: string) {
-  if (field.type === "number") return raw.trim() === "" ? null : Number(raw);
-  return raw.trim();
-}
 
 function Input({ field, value, onChange }: { field: DeliveryField; value: string; onChange: (v: string) => void }) {
   const cls = "w-full rounded-lg border border-line px-2.5 py-1.5 outline-none focus:border-focus";
@@ -38,32 +21,45 @@ function Input({ field, value, onChange }: { field: DeliveryField; value: string
   );
 }
 
+type Source = "result" | "draft" | "none";
+
 function DeliverForm({ job, form }: { job: JobView; form: DeliveryForm }) {
-  const existing = (job.result ?? {}) as Record<string, unknown>;
-  const emptyRow = () => Object.fromEntries(form.itemFields.map((f) => [f.key, ""]));
-  const [rows, setRows] = useState<Row[]>(() => {
-    const list = (existing[form.listKey] as Record<string, unknown>[] | undefined) ?? [];
-    const filled = list.map((r) => Object.fromEntries(form.itemFields.map((f) => [f.key, String(r[f.key] ?? "")])));
-    while (filled.length < form.minItems) filled.push(emptyRow());
-    return filled;
-  });
-  const [extras, setExtras] = useState<Row>(() =>
-    Object.fromEntries(form.extraFields.map((f) => [f.key, String(getPath(existing, f.key) ?? "")])),
-  );
+  // A result being reworked wins; otherwise start from what the agent drafted.
+  const source: Source = job.result ? "result" : job.agentDraft ? "draft" : "none";
+  const sourceData = (job.result ?? job.agentDraft ?? {}) as Record<string, unknown>;
+  // What the form was filled from. Kept in state so a live refresh that brings a draft
+  // in mid-edit can't mix new hidden fields with the inputs the operator is looking at.
+  const [loaded, setLoaded] = useState(() => ({ source, existing: sourceData, ...prefill(form, sourceData) }));
+  const [rows, setRows] = useState<Item[]>(loaded.items);
+  const [extras, setExtras] = useState<Row>(loaded.extras);
+  const [dirty, setDirty] = useState(false);
   const [json, setJson] = useState<string | null>(null);
   const [pending, start] = useTransition();
   const [error, setError] = useState<string | null>(null);
 
-  const build = () => {
-    const result: Record<string, unknown> = {
-      [form.listKey]: rows.map((r) => Object.fromEntries(form.itemFields.map((f) => [f.key, coerce(f, r[f.key] ?? "")]))),
-    };
-    for (const f of form.extraFields) {
-      const v = coerce(f, extras[f.key] ?? "");
-      if (v !== null && v !== "") setPath(result, f.key, v);
-    }
-    return result;
+  const load = () => {
+    const next = { source, existing: sourceData, ...prefill(form, sourceData) };
+    setLoaded(next);
+    setRows(next.items);
+    setExtras(next.extras);
+    setJson(null);
+    setDirty(false);
   };
+  // The source changed under us (the agent's draft landed while this page was open).
+  // Untouched form: take it in now. Edited form: offer it instead of overwriting the operator's work.
+  const sourceChanged = source !== loaded.source;
+  if (sourceChanged && !dirty) load();
+
+  const editRows = (fn: (r: Item[]) => Item[]) => {
+    setDirty(true);
+    setRows(fn);
+  };
+  const editExtras = (fn: (x: Row) => Row) => {
+    setDirty(true);
+    setExtras(fn);
+  };
+  const fromDraft = loaded.source === "draft";
+  const build = () => buildResult(form, loaded.existing, rows, extras);
 
   const submit = () =>
     start(async () => {
@@ -80,17 +76,33 @@ function DeliverForm({ job, form }: { job: JobView; form: DeliveryForm }) {
   return (
     <section className="space-y-4">
       <div className="flex items-baseline justify-between">
-        <h2 className="text-[15px] font-semibold">Deliver</h2>
+        <h2 className="text-[15px] font-semibold">
+          Deliver{fromDraft && <span className="ml-2 text-[12px] font-normal text-ink-3">prefilled from the agent draft</span>}
+        </h2>
         <button className="text-[12px] text-accent-text" onClick={() => setJson(json === null ? JSON.stringify(build(), null, 2) : null)}>
           {json === null ? "Edit as JSON" : "Back to form"}
         </button>
       </div>
+      {sourceChanged && dirty && (
+        <div className="flex items-center justify-between gap-3 rounded-lg bg-accent-soft px-3 py-2 text-[13px]">
+          <span>The agent&apos;s draft is ready. Loading it replaces what you&apos;ve entered.</span>
+          <button className="shrink-0 font-medium text-accent-text" onClick={load}>
+            Load agent draft
+          </button>
+        </div>
+      )}
       {json !== null ? (
-        <textarea value={json} onChange={(e) => setJson(e.target.value)} rows={18} className="w-full rounded-lg border border-line p-2.5 font-mono text-[12px] outline-none focus:border-focus" />
+        <textarea
+          value={json}
+          onChange={(e) => {
+            setDirty(true);
+            setJson(e.target.value);
+          }} rows={18} className="w-full rounded-lg border border-line p-2.5 font-mono text-[12px] outline-none focus:border-focus" />
       ) : (
         <>
           <p className="text-[13px] text-ink-2">
             {form.listLabel}: {form.minItems}–{form.maxItems}. The founder sees exactly what you enter.
+            {fromDraft && " Check the agent's work before delivering; fields not shown here (such as sources) are kept."}
           </p>
           <ol className="space-y-4">
             {rows.map((row, i) => (
@@ -98,7 +110,7 @@ function DeliverForm({ job, form }: { job: JobView; form: DeliveryForm }) {
                 <div className="mb-2 flex items-center justify-between">
                   <span className="text-[12px] text-ink-3">#{i + 1}</span>
                   {rows.length > form.minItems && (
-                    <button className="text-[12px] text-ink-3 hover:text-danger" onClick={() => setRows((r) => r.filter((_, j) => j !== i))}>
+                    <button className="text-[12px] text-ink-3 hover:text-danger" onClick={() => editRows((r) => r.filter((_, j) => j !== i))}>
                       Remove
                     </button>
                   )}
@@ -106,7 +118,7 @@ function DeliverForm({ job, form }: { job: JobView; form: DeliveryForm }) {
                 <div className="grid gap-2 sm:grid-cols-2">
                   {form.itemFields.map((f) => (
                     <div key={f.key} className={f.type === "textarea" ? "sm:col-span-2" : ""}>
-                      <Input field={f} value={row[f.key] ?? ""} onChange={(v) => setRows((r) => r.map((x, j) => (j === i ? { ...x, [f.key]: v } : x)))} />
+                      <Input field={f} value={row.values[f.key] ?? ""} onChange={(v) => editRows((r) => r.map((x, j) => (j === i ? { ...x, values: { ...x.values, [f.key]: v } } : x)))} />
                     </div>
                   ))}
                 </div>
@@ -114,14 +126,14 @@ function DeliverForm({ job, form }: { job: JobView; form: DeliveryForm }) {
             ))}
           </ol>
           {rows.length < form.maxItems && (
-            <button className="h-8 rounded-lg border border-line px-3 text-[13px] font-medium hover:bg-subtle" onClick={() => setRows((r) => [...r, emptyRow()])}>
+            <button className="h-8 rounded-lg border border-line px-3 text-[13px] font-medium hover:bg-subtle" onClick={() => editRows((r) => [...r, emptyItem(form)])}>
               Add another
             </button>
           )}
           <div className="grid gap-2 sm:grid-cols-2">
             {form.extraFields.map((f) => (
               <div key={f.key} className={f.type === "textarea" ? "sm:col-span-2" : ""}>
-                <Input field={f} value={extras[f.key] ?? ""} onChange={(v) => setExtras((x) => ({ ...x, [f.key]: v }))} />
+                <Input field={f} value={extras[f.key] ?? ""} onChange={(v) => editExtras((x) => ({ ...x, [f.key]: v }))} />
               </div>
             ))}
           </div>

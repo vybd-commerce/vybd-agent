@@ -1,5 +1,5 @@
 {
-  "id": "a5ac07c1-5f1a-4725-95a8-7cbcbff5b92d",
+  "id": "a1e7a3a4-f722-4e8e-9ec6-7bfeb0e6ffa0",
   "prevId": "615925f5-bb5c-4a3a-b775-f0fa474fb51a",
   "version": "7",
   "dialect": "postgresql",
@@ -938,6 +938,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "agent_draft": {
+          "name": "agent_draft",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "stripe_checkout_session": {
           "name": "stripe_checkout_session",
           "type": "text",
@@ -1609,154 +1615,6 @@
       },
       "policies": {},
       "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.products": {
-      "name": "products",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "brand_id": {
-          "name": "brand_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "name": {
-          "name": "name",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "description": {
-          "name": "description",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "''"
-        },
-        "materials": {
-          "name": "materials",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "''"
-        },
-        "dimensions": {
-          "name": "dimensions",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "''"
-        },
-        "weight": {
-          "name": "weight",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "''"
-        },
-        "target_unit_cost_cents": {
-          "name": "target_unit_cost_cents",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "target_moq": {
-          "name": "target_moq",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "target_retail_price_cents": {
-          "name": "target_retail_price_cents",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "reference_links": {
-          "name": "reference_links",
-          "type": "text[]",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'"
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "products_brand_name_idx": {
-          "name": "products_brand_name_idx",
-          "columns": [
-            {
-              "expression": "brand_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "lower(\"name\")",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "products_brand_id_brands_id_fk": {
-          "name": "products_brand_id_brands_id_fk",
-          "tableFrom": "products",
-          "tableTo": "brands",
-          "columnsFrom": [
-            "brand_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "products_unit_cost_check": {
-          "name": "products_unit_cost_check",
-          "value": "\"products\".\"target_unit_cost_cents\" >= 0"
-        },
-        "products_moq_check": {
-          "name": "products_moq_check",
-          "value": "\"products\".\"target_moq\" > 0"
-        },
-        "products_retail_price_check": {
-          "name": "products_retail_price_check",
-          "value": "\"products\".\"target_retail_price_cents\" >= 0"
-        }
-      },
       "isRLSEnabled": false
     },
     "public.rate_limits": {

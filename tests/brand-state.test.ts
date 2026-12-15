@@ -61,7 +61,7 @@ it("serves the ordered team and checklist state on initial load and after a team
   expect(await listLanes(operator, brand.id)).toMatchObject([{ id: lanes[0].id }, { id: research.id }, { id: lanes[2].id }, { id: lanes[3].id }]);
   await expect(listLanes(outsider, brand.id)).rejects.toMatchObject({ status: 403 });
   vi.mocked(getCtx).mockResolvedValue(operator);
-  expect((await getBrandStateResponse(request, route)).status).toBe(200);
+  expect((await getBrandStateResponse(request, route)).status).toBe(403);
   vi.mocked(getCtx).mockResolvedValue(null);
   expect((await getBrandStateResponse(request, route)).status).toBe(401);
 });

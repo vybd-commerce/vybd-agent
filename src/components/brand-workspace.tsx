@@ -109,7 +109,10 @@ export function BrandWorkspace({ initial }: { initial: BrandState }) {
 }
 
 function BrandWorkspaceView({ initial }: { initial: BrandState }) {
-  const { state, refresh, refreshFailed, flash, rememberChatMessage, hasPendingChatReply } = useBrandState(initial);
+  const { state, refresh, refreshFailed, flash, rememberChatMessage, hasPendingChatReply, accessLost } = useBrandState(initial);
+  const router = useRouter();
+  const previousRole = useRef(initial.viewerRole);
+  const [leftBrand, setLeftBrand] = useState(false);
   const searchParams = useSearchParams();
   // Returning from checkout (?job=…) opens that job.
   const [tab, setTab] = useState<Tab>(() => (searchParams.get("job") ? "jobs" : "brief"));
@@ -129,6 +132,16 @@ function BrandWorkspaceView({ initial }: { initial: BrandState }) {
   const [retryingRefresh, startRefresh] = useTransition();
   const abort = useRef<AbortController | null>(null);
   useEffect(() => () => abort.current?.abort(), []);
+  useEffect(() => {
+    if (state.viewerRole === previousRole.current) return;
+    previousRole.current = state.viewerRole;
+    router.refresh();
+  }, [router, state.viewerRole]);
+  useEffect(() => {
+    if (!accessLost && !leftBrand) return;
+    abort.current?.abort();
+    window.location.replace("/");
+  }, [accessLost, leftBrand]);
   const brandId = state.brand.id;
 
   const viewJob = useCallback((id: string) => {
@@ -244,11 +257,19 @@ function BrandWorkspaceView({ initial }: { initial: BrandState }) {
     { key: "jobs", label: "Jobs", count: state.jobs.filter((j) => !["cancelled", "accepted"].includes(j.status)).length },
   ];
 
+  if (accessLost || leftBrand) {
+    return <p role="status" className="p-6 text-[13px] text-ink-2">Returning to your brands…</p>;
+  }
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-divider px-4 py-3.5 md:px-6">
         <div className="flex min-w-0 flex-wrap items-center gap-3.5">
-          <BrandName key={state.brand.name} id={brandId} name={state.brand.name} />
+          {state.viewerRole === "owner" ? (
+            <BrandName key={state.brand.name} id={brandId} name={state.brand.name} />
+          ) : (
+            <span className="truncate text-[16px] font-semibold">{state.brand.name}</span>
+          )}
           <StageStepper stage={state.brand.stage} />
         </div>
         <div className="flex items-center gap-2">
@@ -308,7 +329,7 @@ function BrandWorkspaceView({ initial }: { initial: BrandState }) {
               ) : (
                 <MessageList
                   messages={state.messages}
-                  members={state.members}
+                  authors={[...state.members, ...state.formerMessageAuthors]}
                   viewerId={state.viewerId}
                   onStartAutopilot={openAutopilot}
                   pendingUser={pendingUser}
@@ -394,7 +415,7 @@ function BrandWorkspaceView({ initial }: { initial: BrandState }) {
               </>
             )}
             {tab === "snapshot" && <SnapshotTab jobs={state.jobs} onNextStep={onNextStep} busy={busy} />}
-            {tab === "team" && <TeamTab state={state} onRefresh={refresh} onInvite={() => setShare("invite")} refreshFailed={refreshFailed} />}
+            {tab === "team" && <TeamTab state={state} onRefresh={refresh} onInvite={() => setShare("invite")} onLeave={() => setLeftBrand(true)} refreshFailed={refreshFailed} />}
             {tab === "jobs" && (
               <JobsTab
                 jobs={state.jobs}
@@ -428,7 +449,14 @@ function BrandWorkspaceView({ initial }: { initial: BrandState }) {
         />
       )}
       {share && (
-        <ShareSheet state={state} mode={share} onMode={setShare} onClose={() => setShare(null)} onChanged={refresh} />
+        <ShareSheet
+          key={share === "invite" ? state.members.map((member) => member.userId).sort().join(",") : undefined}
+          state={state}
+          mode={share}
+          onMode={setShare}
+          onClose={() => setShare(null)}
+          onChanged={refresh}
+        />
       )}
     </div>
   );
