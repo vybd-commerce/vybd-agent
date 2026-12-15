@@ -47,6 +47,9 @@ export type BuilderRunStatus = "requested" | "approved" | "queued" | "running" |
 export type BuilderRun = { id: string; status: BuilderRunStatus; completedSteps: string[]; error: string | null };
 export type BuilderProposal = { id: string; field: BriefFieldKey; value: string | string[]; rationale: string };
 
+/** One accepted fact, decision or hypothesis in the builder's claims store. */
+export type BuilderClaim = { section: string; text: string; kind: string; confidence: number };
+
 export type BuilderOwnershipTransfer = {
   transferId: string;
   previousTransferId: string | null;
@@ -62,6 +65,8 @@ export interface BuilderApi {
   createBrand(actAs: string, name: string): Promise<{ id: string }>;
   /** (new) GET /v1/brands/{id}/brief?format=fields */
   getBrief(actAs: string, brandId: string): Promise<{ version: number; fields: BriefFields }>;
+  /** GET /v1/brands/{id}/brief: the accepted claims behind each section. */
+  getClaims(actAs: string, brandId: string): Promise<BuilderClaim[]>;
   /** (new) PUT /v1/brands/{id}/brief/fields. Empty value clears a section. */
   putBrief(actAs: string, brandId: string, fields: BriefFields, source: string): Promise<{ version: number }>;
   /** GET /v1/brands/{id}/score */
@@ -185,6 +190,10 @@ const httpBuilder: BuilderApi = {
     const d = await call<{ version: number; fields: Record<string, unknown> }>("GET", `/v1/brands/${brandId}/brief?format=fields`, { actAs });
     return { version: d.version, fields: fromSections(d.fields) };
   },
+  async getClaims(actAs, brandId) {
+    const d = await call<{ sections: { key: string; claims: Omit<BuilderClaim, "section">[] }[] }>("GET", `/v1/brands/${brandId}/brief`, { actAs });
+    return d.sections.flatMap((s) => s.claims.map(({ text, kind, confidence }) => ({ section: s.key, text, kind, confidence })));
+  },
   async putBrief(actAs, brandId, fields, source) {
     return call<{ version: number }>("PUT", `/v1/brands/${brandId}/brief/fields`, {
       actAs,
@@ -281,6 +290,10 @@ export class FakeBuilder implements BuilderApi {
   async getBrief(actAs: string, brandId: string) {
     const b = this.brand(actAs, brandId);
     return { version: b.version, fields: { ...b.fields } };
+  }
+  async getClaims(actAs: string, brandId: string) {
+    const sections = toSections(this.brand(actAs, brandId).fields);
+    return Object.entries(sections).flatMap(([section, v]) => [v].flat().map((text) => ({ section, text, kind: "fact", confidence: 0.9 })));
   }
   async putBrief(actAs: string, brandId: string, fields: BriefFields) {
     const b = this.brand(actAs, brandId);

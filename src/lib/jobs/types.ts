@@ -1,5 +1,6 @@
 import type { z } from "zod";
 import type { BriefFields } from "@/lib/brief";
+import type { BuilderClaim } from "@/lib/builder/client";
 import type { ProposedEdit } from "@/lib/types";
 
 export type JobStatus =
@@ -38,6 +39,7 @@ export type SharePageFeedback = {
 
 export type ResearchTaskContext = {
   feedback?: SharePageFeedback | null;
+  claims?: BuilderClaim[];
 };
 
 export type ResearchTask = {
@@ -70,6 +72,8 @@ export type JobTypeDef<Spec = Record<string, unknown>, Result = Record<string, u
   /** Which progress step each status implies. */
   statusStep: Partial<Record<JobStatus, string>>;
   deliveryForm: DeliveryForm;
+  /** Saved evidence `researchTask` needs beyond the spec. The caller has already checked brand access. */
+  loadTaskContext?: (brandId: string) => Promise<ResearchTaskContext>;
   /** Same work as `run`, handed to the founder's own assistant when there is no server-side model. */
   researchTask?: (spec: Spec, context?: ResearchTaskContext) => ResearchTask;
   /** Agent part of the work. Absent for operator-only jobs. */

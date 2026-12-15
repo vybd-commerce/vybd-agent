@@ -4,6 +4,7 @@ import { useState, useTransition } from "react";
 import { acceptJobAction, postJobMessageAction, updateJobSpecAction } from "@/app/actions";
 import type { CustomerResearchResult } from "@/lib/jobs/customer-research";
 import type { SuppliersResult } from "@/lib/jobs/find-suppliers";
+import type { PositioningResult } from "@/lib/jobs/positioning";
 import type { JobView } from "@/lib/services/jobs";
 import { formatEta, formatPrice, jobStatusLine } from "./format";
 import { JobStatusCard, QuoteCard } from "./job-cards";
@@ -134,6 +135,75 @@ function CustomerResearchResultView({ result }: { result: CustomerResearchResult
                 {a.typicalPrice && <span className="shrink-0 font-mono text-[12px] text-ink-2">{a.typicalPrice}</span>}
               </div>
               <p className="mt-1 text-[13px] text-ink-2">{a.shortcoming}</p>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
+function SourceLink({ href, children }: { href: string; children: React.ReactNode }) {
+  return /^https?:\/\//i.test(href) ? (
+    <a href={href} target="_blank" rel="noreferrer" className="hover:text-accent-text hover:underline">
+      {children}
+    </a>
+  ) : (
+    <>{children}</>
+  );
+}
+
+function PositioningResultView({ result }: { result: PositioningResult }) {
+  return (
+    <div className="space-y-4">
+      <div className="rounded-xl border border-line p-3">
+        <p className="text-[12px] text-ink-3">Recommendation</p>
+        <p className="mt-0.5">{result.recommendation}</p>
+      </div>
+      <div>
+        <p className="mb-2 text-[12px] text-ink-3">Options ({result.options.length}). Apply one from the chat.</p>
+        <ul className="space-y-2">
+          {result.options.map((o, i) => (
+            <li key={i} className="rounded-xl border border-line p-3">
+              <p className="font-medium">{o.name}</p>
+              <p className="mt-1">{o.statement}</p>
+              <p className="mt-2 text-[13px]"><span className="text-ink-3">Gains:</span> {o.gains}</p>
+              <p className="mt-1 text-[13px]"><span className="text-ink-3">Gives up:</span> {o.givesUp}</p>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <div>
+        <p className="mb-2 text-[12px] text-ink-3">Proof you’d need ({result.proofPoints.length})</p>
+        <ul className="space-y-2">
+          {result.proofPoints.map((p, i) => (
+            <li key={i} className="rounded-xl border border-line p-3">
+              <p className="font-medium">{p.claim}</p>
+              <p className="mt-1 text-[13px] text-ink-2">{p.howToProve}</p>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <div>
+        <p className="mb-2 text-[12px] text-ink-3">Competitor map ({result.competitors.length})</p>
+        <ul className="space-y-2">
+          {result.competitors.map((c, i) => (
+            <li key={i} className="rounded-xl border border-line p-3">
+              <p className="font-medium">
+                <SourceLink href={c.sourceUrl}>{c.name}</SourceLink>
+              </p>
+              <p className="mt-1 text-[13px] text-ink-2">{c.position}</p>
+              <p className="mt-1 text-[13px]"><span className="text-ink-3">Gap:</span> {c.gap}</p>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <div>
+        <p className="mb-2 text-[12px] text-ink-3">Sources ({result.sources.length})</p>
+        <ul className="space-y-1 text-[13px]">
+          {result.sources.map((s, i) => (
+            <li key={i}>
+              <SourceLink href={s.url}>{s.title}</SourceLink>
             </li>
           ))}
         </ul>
@@ -311,6 +381,8 @@ function JobDetail({
             <SuppliersResultView result={job.result as unknown as SuppliersResult} />
           ) : job.type === "customer_research" ? (
             <CustomerResearchResultView result={job.result as unknown as CustomerResearchResult} />
+          ) : job.type === "positioning" ? (
+            <PositioningResultView result={job.result as unknown as PositioningResult} />
           ) : job.type === "market_snapshot" ? (
             <button onClick={onOpenSnapshot} className="text-accent-text hover:underline">
               Open the snapshot

@@ -12,7 +12,8 @@ export function getPath(obj: unknown, path: string): unknown {
 function setPath(obj: Obj, path: string, value: unknown) {
   const keys = path.split(".");
   let cur = obj;
-  for (const k of keys.slice(0, -1)) cur = (cur[k] ??= {}) as Obj;
+  // A numeric key is a list index ("options.0.name"), so its parent has to be an array.
+  keys.slice(0, -1).forEach((k, i) => (cur = (cur[k] ??= /^\d+$/.test(keys[i + 1]) ? [] : {}) as Obj));
   cur[keys.at(-1)!] = value;
 }
 

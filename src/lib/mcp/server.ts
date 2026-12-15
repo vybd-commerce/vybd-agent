@@ -271,5 +271,27 @@ Run customer research for ${brand ? `my brand "${brand}"` : "my most recent bran
     }),
   );
 
+  if (has("brand:read", "brand:write", "jobs:approve")) server.registerPrompt(
+    "run_positioning",
+    {
+      title: "Work on positioning",
+      description: "Map how competitors position themselves and compare 3 positioning options with trade-offs, proof needed and sources.",
+      argsSchema: { brand: z.string().optional().describe("Brand name; defaults to the most recent") },
+    },
+    ({ brand }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `${preamble}
+
+Work on positioning for ${brand ? `my brand "${brand}"` : "my most recent brand"}. Steps: list_brands, get_brand_brief (if it has no one-liner or customer yet, ask me first), quote_job with type positioning, then approve_job (I approve). If the job returns researchTask, do that research yourself with web search and call submit_job_result. If it's rejected, fix and resubmit. Finish with the 3 options and what each gives up, your recommendation, and the web link. Don't change the brief's positioning until I pick one.`,
+          },
+        },
+      ],
+    }),
+  );
+
   return server;
 }

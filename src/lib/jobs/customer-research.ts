@@ -285,6 +285,7 @@ export const customerResearch: JobTypeDef<CustomerResearchSpec, CustomerResearch
         .join(". "),
     }),
   quote: () => PRICES.customer_research,
+  loadTaskContext: async (brandId) => ({ feedback: await getBrandFeedbackForResearchUnchecked(brandId) }),
   researchTask,
   steps: [
     { key: "spec", label: "Brief read" },
