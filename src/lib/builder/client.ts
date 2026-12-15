@@ -191,8 +191,8 @@ const httpBuilder: BuilderApi = {
     return { version: d.version, fields: fromSections(d.fields) };
   },
   async getClaims(actAs, brandId) {
-    const d = await call<{ sections: { key: string; claims: Omit<BuilderClaim, "section">[] }[] }>("GET", `/v1/brands/${brandId}/brief`, { actAs });
-    return d.sections.flatMap((s) => s.claims.map(({ text, kind, confidence }) => ({ section: s.key, text, kind, confidence })));
+    const d = await call<{ sections?: { key: string; claims?: Omit<BuilderClaim, "section">[] | null }[] | null }>("GET", `/v1/brands/${brandId}/brief`, { actAs });
+    return (d.sections ?? []).flatMap((s) => (s.claims ?? []).map(({ text, kind, confidence }) => ({ section: s.key, text, kind, confidence })));
   },
   async putBrief(actAs, brandId, fields, source) {
     return call<{ version: number }>("PUT", `/v1/brands/${brandId}/brief/fields`, {
@@ -293,7 +293,12 @@ export class FakeBuilder implements BuilderApi {
   }
   async getClaims(actAs: string, brandId: string) {
     const sections = toSections(this.brand(actAs, brandId).fields);
-    return Object.entries(sections).flatMap(([section, v]) => [v].flat().map((text) => ({ section, text, kind: "fact", confidence: 0.9 })));
+    return Object.entries(sections).flatMap(([section, v]) =>
+      [v]
+        .flat()
+        .filter((text) => text.trim())
+        .map((text) => ({ section, text, kind: "fact", confidence: 0.9 })),
+    );
   }
   async putBrief(actAs: string, brandId: string, fields: BriefFields) {
     const b = this.brand(actAs, brandId);

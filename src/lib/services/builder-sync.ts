@@ -100,9 +100,10 @@ export async function pullBrief(brandId: string): Promise<{ stale: boolean }> {
 
 /**
  * What the builder's claims store knows about the brand, for research jobs. Best effort: without the
- * builder the research runs on the job's spec and web search alone. Callers check brand access.
+ * builder the research runs on the job's spec and web search alone.
+ * Unchecked: takes a bare brandId without Ctx; callers must verify brand access first.
  */
-export async function loadBrandClaims(brandId: string): Promise<BuilderClaim[]> {
+export async function loadBrandClaimsUnchecked(brandId: string): Promise<BuilderClaim[]> {
   if (!builderEnabled()) return [];
   try {
     const link = await ensureBuilderBrand(brandId);

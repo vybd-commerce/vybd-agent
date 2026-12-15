@@ -3,7 +3,7 @@ import { z } from "zod";
 import { formatValue } from "@/lib/brief";
 import type { BuilderClaim } from "@/lib/builder/client";
 import { DEMO_POSITIONING, demoMode } from "@/lib/demo/script";
-import { loadBrandClaims } from "@/lib/services/builder-sync";
+import { loadBrandClaimsUnchecked } from "@/lib/services/builder-sync";
 import { PRICES } from "./prices";
 import { runResearchAgent } from "./research-agent";
 import type { AgentRunHelpers, DeliveryField, JobTypeDef, ResearchTask, ResearchTaskContext } from "./types";
@@ -52,7 +52,8 @@ export const positioningResultSchema = z.object({
   options: z
     .array(optionSchema)
     .length(3)
-    .refine((o) => new Set(o.map((x) => x.statement.toLowerCase())).size === o.length, "Each option needs a different statement"),
+    .refine((o) => new Set(o.map((x) => x.statement.toLowerCase())).size === o.length, "Each option needs a different statement")
+    .refine((o) => new Set(o.map((x) => x.name.toLowerCase())).size === o.length, "Each option needs a different name"),
   recommendation: z.string().min(1).describe("Which option you'd pick and why, in one or two sentences."),
   proofPoints: z.array(proofPointSchema).min(2).max(6),
   sources: z.array(sourceSchema).min(1).max(15).describe("Pages the options and proof points rest on."),
@@ -90,13 +91,25 @@ const MAX_CLAIM_CHARS = 300;
 
 const oneLine = (text: string) => text.replace(/[<>]/g, "").replace(/\s+/g, " ").trim();
 
+// Claims come from another service, so a blank text or a missing confidence is possible.
+const hasText = (c: BuilderClaim) => typeof c.text === "string" && oneLine(c.text) !== "";
+const confidenceOf = (c: BuilderClaim) => (Number.isFinite(c.confidence) ? c.confidence : 0);
+
+function claimLabel(c: BuilderClaim): string {
+  const confidence = Number.isFinite(c.confidence) ? `${Math.round(c.confidence * 100)}%` : "confidence unknown";
+  return [oneLine(c.section), oneLine(c.kind ?? ""), confidence].filter(Boolean).join(" · ");
+}
+
+/** The claims as a data block for the prompt, or "" when none has any text. */
 export function formatClaims(claims: BuilderClaim[]): string {
   // Settled knowledge first, so the cap drops the least certain items.
   const settled = (c: BuilderClaim) => (c.kind === "decision" || c.kind === "constraint" ? 1 : 0);
-  const lines = [...claims]
-    .sort((a, b) => settled(b) - settled(a) || b.confidence - a.confidence)
+  const lines = claims
+    .filter(hasText)
+    .sort((a, b) => settled(b) - settled(a) || confidenceOf(b) - confidenceOf(a))
     .slice(0, MAX_CLAIMS)
-    .map((c) => `- [${oneLine(c.section)} · ${oneLine(c.kind)} · ${Math.round(c.confidence * 100)}%] ${JSON.stringify(oneLine(c.text).slice(0, MAX_CLAIM_CHARS))}`);
+    .map((c) => `- [${claimLabel(c)}] ${JSON.stringify(oneLine(c.text).slice(0, MAX_CLAIM_CHARS))}`);
+  if (lines.length === 0) return "";
   return ["<brand_knowledge>", ...lines, "</brand_knowledge>"].join("\n");
 }
 
@@ -112,12 +125,13 @@ export function buildPositioningPrompt(spec: PositioningSpec, claims: BuilderCla
     `Founder's price: ${spec.price || "(not given)"}`,
     spec.notes && `Notes: ${spec.notes}`,
   ].filter(Boolean);
-  if (claims.length > 0) lines.push("", formatClaims(claims));
+  const knowledge = formatClaims(claims);
+  if (knowledge) lines.push("", knowledge);
   return lines.join("\n");
 }
 
 async function runPositioning(spec: PositioningSpec, helpers: AgentRunHelpers): Promise<PositioningResult> {
-  const claims = await loadBrandClaims(helpers.brandId);
+  const claims = (await loadBrandClaimsUnchecked(helpers.brandId)).filter(hasText);
   if (claims.length > 0) await helpers.progress("", `Loaded ${claims.length} saved facts and decisions about the brand`);
   await helpers.progress("", "Reading how competitors position themselves");
   const result = await runResearchAgent({
@@ -187,7 +201,7 @@ export const positioning: JobTypeDef<PositioningSpec, PositioningResult> = {
       notes: brief.channels?.length ? `Channels: ${formatValue(brief.channels)}` : "",
     }),
   quote: () => PRICES.positioning,
-  loadTaskContext: async (brandId) => ({ claims: await loadBrandClaims(brandId) }),
+  loadTaskContext: async (brandId) => ({ claims: await loadBrandClaimsUnchecked(brandId) }),
   researchTask,
   steps: [
     { key: "spec", label: "Brief read" },

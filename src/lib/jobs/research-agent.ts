@@ -46,27 +46,24 @@ export async function runResearchAgent<Result>(opts: {
     messages.push({ role: "assistant", content: message.content });
     if (message.stop_reason === "pause_turn") continue;
 
-    const submit = message.content.find(
-      (b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use" && b.name === submitTool.name,
-    );
-    if (!submit) {
+    const toolUses = message.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use");
+    if (toolUses.length === 0) {
       messages.push({ role: "user", content: `Finish by calling ${submitTool.name} with the full result.` });
       continue;
     }
 
-    const parsed = resultSchema.safeParse(submit.input);
-    if (parsed.success) return parsed.data;
-    messages.push({
-      role: "user",
-      content: [
-        {
-          type: "tool_result",
-          tool_use_id: submit.id,
-          is_error: true,
-          content: `Invalid ${name}: ${z.prettifyError(parsed.error)}. Fix and call ${submitTool.name} again.`,
-        },
-      ],
-    });
+    // The API rejects the next turn unless every tool_use gets a tool_result.
+    const errors: Anthropic.Beta.BetaToolResultBlockParam[] = [];
+    for (const use of toolUses) {
+      let content = `Unknown tool. Call ${submitTool.name} with the full result.`;
+      if (use.name === submitTool.name) {
+        const parsed = resultSchema.safeParse(use.input);
+        if (parsed.success) return parsed.data;
+        content = `Invalid ${name}: ${z.prettifyError(parsed.error)}. Fix and call ${submitTool.name} again.`;
+      }
+      errors.push({ type: "tool_result", tool_use_id: use.id, is_error: true, content });
+    }
+    messages.push({ role: "user", content: errors });
   }
   throw new Error(`The research agent did not finish the ${name}.`);
 }

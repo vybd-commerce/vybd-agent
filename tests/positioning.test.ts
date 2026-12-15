@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, schema, sql } from "@/db";
-import { resetFakeBuilder, type FakeBuilder } from "@/lib/builder/client";
+import { resetFakeBuilder, type BuilderClaim, type FakeBuilder } from "@/lib/builder/client";
 import { DEMO_POSITIONING } from "@/lib/demo/script";
 import { buildResult, prefill } from "@/lib/jobs/delivery-form";
 import { buildPositioningPrompt, formatClaims, positioning, positioningResultSchema } from "@/lib/jobs/positioning";
@@ -61,6 +61,7 @@ describe("positioning result schema", () => {
     expect(valid({ options: [a, b] })).toBe(false);
     expect(valid({ options: [a, b, c, { ...a, statement: "Another" }] })).toBe(false);
     expect(valid({ options: [a, b, { ...c, statement: a.statement.toUpperCase() }] })).toBe(false);
+    expect(valid({ options: [a, b, { ...c, name: a.name.toUpperCase() }] })).toBe(false);
     expect(valid({ options: [a, b, { ...c, givesUp: "" }] })).toBe(false);
   });
 
@@ -96,6 +97,17 @@ describe("positioning prompt", () => {
     expect(block.match(/<\/brand_knowledge>/g)).toHaveLength(1);
   });
 
+  it("skips blank claims and never prints a broken confidence", () => {
+    const blank = { section: "price", text: " \n", kind: "fact", confidence: 0.9 };
+    const unrated = { section: "customer", text: "Moms", kind: "fact" } as BuilderClaim;
+    const rated = { section: "goals", text: "100 orders", kind: "fact", confidence: 0.5 };
+    expect(formatClaims([blank, unrated, rated]).split("\n").slice(1, -1)).toEqual([
+      '- [goals · fact · 50%] "100 orders"',
+      '- [customer · fact · confidence unknown] "Moms"',
+    ]);
+    expect(buildPositioningPrompt(positioning.draftSpec({}), [blank])).not.toContain("<brand_knowledge>");
+  });
+
   it("leaves the block out without claims", () => {
     const spec = positioning.draftSpec({ oneLiner: "Scalp oil", competitors: ["Vegamour", "Nutrafol"] });
     const prompt = buildPositioningPrompt(spec);
@@ -118,6 +130,15 @@ describe("positioning on the server", () => {
     expect(model.calls).toHaveLength(2);
     expect(String(model.calls[0].messages[0].content)).toContain('[customer · fact · 90%] "Women 35-50 with thinning hair"');
     expect(JSON.stringify(model.calls[1].messages.at(-1))).toContain("Invalid positioning");
+  });
+
+  it("answers every tool call when the model submits more than once in a turn", async () => {
+    const brand = await createBrand(ctx, { name: "Two submits" });
+    const bad = (id: string) => ({ type: "tool_use", id, name: "submit_positioning", input: {} });
+    model.replies = [{ stop_reason: "tool_use", content: [bad("a"), bad("b")] }, submit(DEMO_POSITIONING)];
+    expect(await run(brand.id)).toEqual(DEMO_POSITIONING);
+    const results = model.calls[1].messages.at(-1)!.content as { type: string; tool_use_id: string }[];
+    expect(results.map((r) => [r.type, r.tool_use_id])).toEqual([["tool_result", "a"], ["tool_result", "b"]]);
   });
 
   it("falls back to web search alone when the claims store is down", async () => {
