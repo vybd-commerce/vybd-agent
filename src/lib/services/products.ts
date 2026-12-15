@@ -1,8 +1,8 @@
 import { and, asc, eq, ne, sql } from "drizzle-orm";
-import { db, schema } from "@/db";
+import { db, schema, type Transaction } from "@/db";
 import { MAX_PRODUCTS, productPatchSchema, toCents, type ProductInput, type ProductPatch, type ProductView } from "@/lib/products";
 import { type Ctx, InvalidStateError, NotFoundError } from "./context";
-import { getBrand, getMemberBrand } from "./brands";
+import { getBrand, withMemberBrandLock } from "./brands";
 import { emitBrandEvent } from "./events";
 
 type ProductRow = typeof schema.products.$inferSelect;
@@ -42,12 +42,6 @@ function toColumns(patch: ProductPatch) {
   return Object.fromEntries(Object.entries(columns).filter(([, v]) => v !== undefined)) as Partial<typeof schema.products.$inferInsert>;
 }
 
-type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
-
-/** Writes to one brand's products run one at a time, so name checks, the MAX_PRODUCTS count and read-then-update hold. */
-const lockBrand = (tx: Tx, brandId: string) =>
-  tx.select({ id: schema.brands.id }).from(schema.brands).where(eq(schema.brands.id, brandId)).for("no key update");
-
 const sameName = (brandId: string, name: string) =>
   and(eq(schema.products.brandId, brandId), sql`lower(${schema.products.name}) = lower(${name})`);
 
@@ -58,8 +52,8 @@ export async function listProducts(ctx: Ctx, brandId: string) {
 }
 
 /** Use only with a brand already authorized for the current caller. */
-export async function listProductsForBrand(brandId: string): Promise<ProductView[]> {
-  const rows = await db.query.products.findMany({
+export async function listProductsForBrand(brandId: string, tx?: Transaction): Promise<ProductView[]> {
+  const rows = await (tx ?? db).query.products.findMany({
     where: eq(schema.products.brandId, brandId),
     orderBy: [asc(schema.products.createdAt), asc(schema.products.id)],
   });
@@ -69,18 +63,18 @@ export async function listProductsForBrand(brandId: string): Promise<ProductView
 /**
  * Create or update a product. With `productId`, patches that product. Without it, `name` picks the product
  * (case-insensitive): an existing one is patched, otherwise a new one is created. Any team member can.
+ * Membership is checked inside the brand lock with the write, so a member removed mid-call can't still write.
+ * The lock also serializes one brand's product writes: name checks, the MAX_PRODUCTS count and read-then-update hold.
  */
 export async function upsertProduct(
   ctx: Ctx,
   brandId: string,
   input: ProductInput & { productId?: string },
 ): Promise<ProductView & { created: boolean; changed: boolean }> {
-  const brand = await getMemberBrand(ctx, brandId);
   const { productId, ...fields } = input;
   const values = toColumns(productPatchSchema.parse(fields));
 
-  const { row, created, changed } = await db.transaction(async (tx) => {
-    await lockBrand(tx, brand.id);
+  const { row, created, changed } = await withMemberBrandLock(ctx, brandId, async (tx, brand) => {
 
     const existing = productId
       ? await tx.query.products.findFirst({
@@ -111,6 +105,7 @@ export async function upsertProduct(
         .set({ ...patch, updatedAt: new Date() })
         .where(eq(schema.products.id, existing.id))
         .returning();
+      await emitBrandEvent(brand.id, { type: "products" }, tx);
       return { row: updated, created: false, changed: true };
     }
 
@@ -123,25 +118,25 @@ export async function upsertProduct(
       .insert(schema.products)
       .values({ ...values, name: values.name, brandId: brand.id })
       .returning();
+    await emitBrandEvent(brand.id, { type: "products" }, tx);
     return { row: inserted, created: true, changed: true };
   });
 
-  if (changed) await emitBrandEvent(brand.id, { type: "products" });
   return { ...toView(row), created, changed };
 }
 
 /** Delete a product. Any team member can. */
 export async function removeProduct(ctx: Ctx, brandId: string, productId: string): Promise<ProductView> {
-  const brand = await getMemberBrand(ctx, brandId);
-  const [removed] = await db.transaction(async (tx) => {
-    // Same lock as upsertProduct: a delete can't land between its read and its update.
-    await lockBrand(tx, brand.id);
-    return tx
+  // Same lock as upsertProduct: membership is checked with the delete, and a delete can't land between
+  // an upsert's read and its update.
+  const removed = await withMemberBrandLock(ctx, brandId, async (tx, brand) => {
+    const [row] = await tx
       .delete(schema.products)
       .where(and(eq(schema.products.id, productId), eq(schema.products.brandId, brand.id)))
       .returning();
+    if (!row) throw new NotFoundError("Product not found");
+    await emitBrandEvent(brand.id, { type: "products" }, tx);
+    return row;
   });
-  if (!removed) throw new NotFoundError("Product not found");
-  await emitBrandEvent(brand.id, { type: "products" });
   return toView(removed);
 }

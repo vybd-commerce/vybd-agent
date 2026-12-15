@@ -2,12 +2,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { db, schema, sql } from "@/db";
 import { createMcpServer } from "@/lib/mcp/server";
 import { describeProduct, MAX_PRODUCTS, toCents } from "@/lib/products";
 import { ALL_SCOPES, type Scope } from "@/lib/scopes";
-import { createBrand } from "@/lib/services/brands";
+import { createBrand, withBrandLock } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
 import { latestConversation } from "@/lib/services/conversations";
 import { acceptInvite, getOrCreateInvite } from "@/lib/services/invites";
@@ -115,6 +115,25 @@ describe("products service", () => {
     expect(describeProduct(p)).toBe("Scalp oil — Line one line two");
   });
 
+  it("reads commas only as thousands grouping, and a dollar sign only on money", async () => {
+    const brandId = await teamBrand();
+    const p = await upsertProduct(owner, brandId, { name: "Oil", targetUnitCost: "$1,250.50", targetMoq: "12,500" });
+    expect(p).toMatchObject({ targetUnitCost: 1250.5, targetMoq: 12500 });
+    // "4,50" is a decimal comma, not 450 dollars; "$500" is money, not a quantity.
+    for (const [field, bad] of [
+      ["targetUnitCost", "4,50"],
+      ["targetUnitCost", "1,00,000"],
+      ["targetUnitCost", "1,0000"],
+      ["targetRetailPrice", ",500"],
+      ["targetMoq", "$500"],
+      ["targetMoq", "500.0"],
+      ["targetMoq", "1,50"],
+    ] as const) {
+      await expect(upsertProduct(owner, brandId, { productId: p.id, [field]: bad })).rejects.toThrow();
+    }
+    expect((await listProducts(owner, brandId))[0]).toMatchObject({ targetUnitCost: 1250.5, targetMoq: 12500 });
+  });
+
   it("takes numbers sent as text, but never turns a blank or a word into 0", async () => {
     const brandId = await teamBrand();
     const p = await upsertProduct(owner, brandId, { name: "Oil", targetUnitCost: "4.5", targetMoq: "1,000", targetRetailPrice: " $28 " });
@@ -197,6 +216,34 @@ describe("products service", () => {
     await expect(upsertProduct(owner, brandId, { name: "X", referenceLinks: [1, 2, 3, 4, 5].map(link) })).resolves.toMatchObject({ created: true });
   });
 
+  it("refuses a write from a member removed while the write waited for the brand lock", async () => {
+    for (const write of [
+      (brandId: string) => upsertProduct(member, brandId, { name: "Late" }),
+      (brandId: string) => removeProduct(member, brandId, "00000000-0000-4000-8000-000000000000"),
+    ]) {
+      const brandId = await teamBrand();
+      // Hold the brand lock while removing the member, the way member management does.
+      let locked!: () => void;
+      let release!: () => void;
+      const lockHeld = new Promise<void>((r) => (locked = r));
+      const released = new Promise<void>((r) => (release = r));
+      const removal = withBrandLock(brandId, async (tx) => {
+        await tx
+          .delete(schema.brandMembers)
+          .where(and(eq(schema.brandMembers.brandId, brandId), eq(schema.brandMembers.userId, member.userId)));
+        locked();
+        await released;
+      });
+      await lockHeld;
+      const pending = write(brandId);
+      await new Promise((r) => setTimeout(r, 100)); // let the write reach the lock and wait there
+      release();
+      await removal;
+      await expect(pending).rejects.toThrow("Not your brand");
+      expect(await listProducts(owner, brandId)).toHaveLength(0);
+    }
+  });
+
   it("removes a product once", async () => {
     const brandId = await teamBrand();
     const p = await upsertProduct(owner, brandId, oil);
@@ -226,6 +273,20 @@ describe("find_suppliers specs", () => {
     expect(describeProduct(p)).toBe(
       "Scalp oil 50ml — Lightweight pre-wash oil; materials: Rosemary and jojoba oil; size: 50 ml amber glass, 120 g; target unit cost $4.50; MOQ 500 units; retail $28; references: https://example.com/oil",
     );
+  });
+
+  it("takes spec-wide targets only from the products the quote sources", async () => {
+    const brandId = await teamBrand();
+    await upsertProduct(owner, brandId, oil);
+    // The only saved product is Oil, but this quote is for something else: none of Oil's targets apply.
+    const other = await quoteJob(owner, brandId, "find_suppliers", { products: ["Shampoo bar"] });
+    expect(other.spec).toMatchObject({ products: ["Shampoo bar"], materials: "", moq: "", targetUnitCost: "" });
+    // Oil named alone gets its targets, but a value the caller sent wins.
+    const named = await quoteJob(owner, brandId, "find_suppliers", { products: ["scalp oil 50ml"], moq: "200 units" });
+    expect(named.spec).toMatchObject({ materials: oil.materials, moq: "200 units", targetUnitCost: "$4.50" });
+    // Oil plus an unsaved product: targets would differ per line, so none are filled.
+    const mixed = await quoteJob(owner, brandId, "find_suppliers", { products: ["Scalp oil 50ml", "Shampoo bar"] });
+    expect(mixed.spec).toMatchObject({ materials: "", moq: "", targetUnitCost: "" });
   });
 
   it("leaves spec-wide targets empty when several products differ", async () => {

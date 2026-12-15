@@ -122,7 +122,7 @@ export async function quoteJob(ctx: Ctx, brandId: string, type: string, specInpu
   const job = await withMemberBrandLock(ctx, brandId, async (tx, brand) => {
     const brief = await latestBrief(brand.id, tx);
     // Only job types that use saved products pay for loading them. Read under the lock, like the brief.
-    const products = def.withProducts ? await listProductsForBrand(brand.id) : [];
+    const products = def.withProducts ? await listProductsForBrand(brand.id, tx) : [];
     const drafted = def.draftSpec(brief.fields, products) as Record<string, unknown>;
     const merged = def.specSchema.parse({ ...drafted, ...stripEmpty(specInput) });
     const spec = (def.withProducts ? def.withProducts(merged, products) : merged) as Record<string, unknown>;

@@ -5,18 +5,25 @@ export const MAX_PRODUCTS = 25;
 
 const MAX_USD = 1_000_000;
 
+// Digits, or thousands grouped by commas exactly every three digits ("1,000", "12,500"). "4,50" and "1,00,0" don't match,
+// so a decimal comma can never be read as a thousands separator.
+const WHOLE = String.raw`(?:\d{1,3}(?:,\d{3})+|\d+)`;
+const MONEY_TEXT = new RegExp(String.raw`^\$?${WHOLE}(?:\.\d+)?$`);
+const COUNT_TEXT = new RegExp(`^${WHOLE}$`);
+
 /**
- * A number, or a string that is plainly one ("4.5", "$4.50", "1,000"): weaker models send numbers as text.
- * Anything else is rejected, "" included, so a blank never turns into 0. null clears the field.
+ * A number, or a string that is plainly one: weaker models send numbers as text. Money takes "4.5", "$4.50",
+ * "$1,250.00"; counts take "500" or "1,000", with no "$" and no decimals. Anything else is rejected, "" included,
+ * so a blank never turns into 0. null clears the field.
  */
-const numeric = <T extends z.ZodNumber>(num: T) =>
+const numeric = <T extends z.ZodNumber>(num: T, kind: "money" | "count") =>
   z
     .union([
       num,
       z
         .string()
         .trim()
-        .regex(/^\$?\d[\d,]*(\.\d+)?$/, "Send a number, e.g. 4.5")
+        .regex(kind === "money" ? MONEY_TEXT : COUNT_TEXT, kind === "money" ? "Send an amount in USD, e.g. 4.5" : "Send a whole number, e.g. 500")
         .transform((s) => Number(s.replace(/[$,]/g, "")))
         .pipe(num),
     ])
@@ -33,9 +40,9 @@ export const productFieldsSchema = z.object({
   materials: z.string().trim().max(500).optional().describe("Materials, formulation or ingredients."),
   dimensions: z.string().trim().max(100).optional().describe("Size, e.g. '10 x 4 x 4 cm' or '50 ml'."),
   weight: z.string().trim().max(50).optional().describe("Weight, e.g. '120 g'."),
-  targetUnitCost: numeric(z.number().nonnegative().max(MAX_USD)).describe("Target landed cost per unit in USD."),
-  targetMoq: numeric(z.number().int().positive().max(10_000_000)).describe("Largest minimum order quantity the founder can take, in units."),
-  targetRetailPrice: numeric(z.number().nonnegative().max(MAX_USD)).describe("Planned retail price in USD."),
+  targetUnitCost: numeric(z.number().nonnegative().max(MAX_USD), "money").describe("Target landed cost per unit in USD."),
+  targetMoq: numeric(z.number().int().positive().max(10_000_000), "count").describe("Largest minimum order quantity the founder can take, in units."),
+  targetRetailPrice: numeric(z.number().nonnegative().max(MAX_USD), "money").describe("Planned retail price in USD."),
   referenceLinks: z
     .array(z.url({ protocol: /^https?$/ }).max(300))
     .max(5)

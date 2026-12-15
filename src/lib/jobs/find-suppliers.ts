@@ -46,30 +46,34 @@ export const findSuppliers: JobTypeDef<SuppliersSpec, SuppliersResult> = {
   fulfillerLabel: "Vybd sourcing operator",
   specSchema: suppliersSpecSchema as z.ZodType<SuppliersSpec>,
   resultSchema: suppliersResultSchema as z.ZodType<SuppliersResult>,
-  draftSpec: (brief, products) => {
-    // Spec-wide targets only come from a product when there is exactly one; with several they differ per line.
-    const only = products.length === 1 ? products[0] : undefined;
-    return suppliersSpecSchema.parse({
+  draftSpec: (brief, products) =>
+    suppliersSpecSchema.parse({
       products: products.length ? products.map(describeProduct) : [brief.oneLiner || "Core product"],
-      materials: only?.materials ?? "",
-      moq: only?.targetMoq != null ? formatMoq(only.targetMoq) : "",
-      targetUnitCost: only?.targetUnitCost != null ? formatUsd(only.targetUnitCost) : "",
       regions: ["US", "China"],
       mustHaves: ["Private label", "US-ready labels"],
       notes: brief.positioning ? `Positioning: ${brief.positioning}` : "",
-    });
-  },
-  withProducts: (spec, products) => ({
-    ...spec,
-    products: [
+    }),
+  // Runs on the final spec, so defaults follow the products actually being sourced, not every saved one.
+  withProducts: (spec, products) => {
+    // Each line is a saved product (named by the caller, or a drafted line) or free text for something unsaved.
+    const picked = [
       ...new Set(
-        spec.products.map((line) => {
-          const saved = products.find((p) => p.name.toLowerCase() === line.trim().toLowerCase());
-          return saved ? describeProduct(saved) : line;
-        }),
+        spec.products.map(
+          (line) => products.find((p) => p.name.toLowerCase() === line.trim().toLowerCase() || describeProduct(p) === line) ?? line.trim(),
+        ),
       ),
-    ],
-  }),
+    ];
+    // Spec-wide targets come only from a saved product that is the whole selection; with several they differ
+    // per line, and an unsaved product has none. The caller's own values always win.
+    const only = picked.length === 1 && typeof picked[0] !== "string" ? picked[0] : undefined;
+    return {
+      ...spec,
+      products: [...new Set(picked.map((p) => (typeof p === "string" ? p : describeProduct(p))))],
+      materials: spec.materials || only?.materials || "",
+      moq: spec.moq || (only?.targetMoq != null ? formatMoq(only.targetMoq) : ""),
+      targetUnitCost: spec.targetUnitCost || (only?.targetUnitCost != null ? formatUsd(only.targetUnitCost) : ""),
+    };
+  },
   quote: () => PRICES.find_suppliers,
   steps: [
     { key: "spec", label: "Spec drafted" },
