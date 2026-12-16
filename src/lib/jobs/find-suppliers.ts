@@ -12,21 +12,25 @@ const RENDERINGS: SpecTargets[] = [false, true].flatMap((materials) =>
 const isRenderingOf = (p: ProductView, line: string) => RENDERINGS.some((omit) => describeProduct(p, omit) === line);
 
 /**
- * The saved product behind each product line, or null for free text. An unchanged line from the previous spec keeps
- * its product by ID, so it still re-renders after the catalog entry changes. Other lines resolve by exact name, then
- * by our current rendering. A line someone rewrote by hand matches none and is kept as typed.
+ * The saved product behind each product line, or null for free text. A line left unchanged from the previous spec
+ * keeps its identity: its product by ID (re-rendered from the current catalog), or free text if it was free text or
+ * its product has since been deleted. Only new or edited lines are matched to the catalog: by exact name, then by our
+ * current rendering. A line someone rewrote by hand matches neither and is kept as typed.
  */
 function resolveLines(lines: string[], products: ProductView[], previous?: Partial<SuppliersSpec>) {
   const byId = new Map(products.map((p) => [p.id, p]));
   const norm = (s: string) => s.replace(/\s+/g, " ").toLowerCase();
-  const kept = (previous?.products ?? []).map((line, i) => ({ line, id: previous?.productIds?.[i] ?? null }));
+  const prevLines = previous?.products ?? [];
+  const prevIds = previous?.productIds ?? [];
+  // A spec without an ID for every line predates productIds, so it has no identities to keep.
+  const kept = prevIds.length === prevLines.length ? prevLines.map((line, i) => ({ line, id: prevIds[i] })) : [];
   return lines.map((line) => {
-    const prior = kept.findIndex((k) => k.id && k.line === line);
-    const id = prior >= 0 ? kept.splice(prior, 1)[0].id : null;
-    const saved =
-      (id && byId.get(id)) ||
-      products.find((p) => norm(p.name) === norm(line)) ||
-      products.find((p) => isRenderingOf(p, line));
+    const prior = kept.findIndex((k) => k.line === line);
+    if (prior >= 0) {
+      const { id } = kept.splice(prior, 1)[0];
+      return { line, saved: (id && byId.get(id)) || undefined };
+    }
+    const saved = products.find((p) => norm(p.name) === norm(line)) || products.find((p) => isRenderingOf(p, line));
     return { line, saved };
   });
 }

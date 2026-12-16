@@ -387,6 +387,49 @@ describe("find_suppliers specs", () => {
     expect(one.spec).toMatchObject({ products: ["Oil — Light"], productIds: [named.id] });
   });
 
+  it("keeps a deleted product's line, untied, when an edit leaves it unchanged", async () => {
+    const brandId = await teamBrand();
+    const light = await upsertProduct(owner, brandId, { name: "Oil", description: "Light" });
+    const named = await upsertProduct(owner, brandId, { name: "Oil — Light" });
+    const all = await quoteJob(owner, brandId, "find_suppliers");
+    expect(all.spec.productIds).toEqual([light.id, named.id]);
+
+    // Oil is deleted. Its line now reads exactly like the surviving product's, but a notes-only edit keeps both lines.
+    await removeProduct(owner, brandId, light.id);
+    const edited = await updateJobSpec(owner, all.id, { ...editorFields(all.spec), notes: "Prefer US suppliers" });
+    expect(edited.spec).toMatchObject({ products: ["Oil — Light", "Oil — Light"], productIds: [null, named.id], notes: "Prefer US suppliers" });
+
+    // And they stay that way through further edits.
+    const again = await updateJobSpec(owner, all.id, { ...editorFields(edited.spec), notes: "" });
+    expect(again.spec.productIds).toEqual([null, named.id]);
+  });
+
+  it("keeps an unchanged free-text line as typed when a matching product is saved later", async () => {
+    const brandId = await teamBrand();
+    const job = await quoteJob(owner, brandId, "find_suppliers", { products: ["Shampoo Bar"] });
+    expect(job.spec).toMatchObject({ products: ["Shampoo Bar"], productIds: [null] });
+
+    const bar = await upsertProduct(owner, brandId, { name: "Shampoo Bar", materials: "Coconut oil", targetMoq: 300 });
+    const notes = await updateJobSpec(owner, job.id, { ...editorFields(job.spec), notes: "Plastic-free packaging" });
+    expect(notes.spec).toMatchObject({ products: ["Shampoo Bar"], productIds: [null] });
+
+    // A new or edited line is matched to the catalog: retyping the line ties it to the saved product.
+    const retyped = await updateJobSpec(owner, job.id, { ...editorFields(notes.spec), products: ["shampoo bar"] });
+    expect(retyped.spec).toMatchObject({ products: [describeProduct(bar)], productIds: [bar.id] });
+  });
+
+  it("matches every line to the catalog when a stored spec has no product IDs", async () => {
+    const brandId = await teamBrand();
+    const p = await upsertProduct(owner, brandId, oil);
+    const job = await quoteJob(owner, brandId, "find_suppliers");
+    // A spec saved before productIds existed.
+    const { productIds: _ids, ...legacy } = job.spec;
+    void _ids;
+    await db.update(schema.jobs).set({ spec: legacy }).where(eq(schema.jobs.id, job.id));
+    const edited = await updateJobSpec(owner, job.id, { notes: "x" });
+    expect(edited.spec).toMatchObject({ products: [describeProduct(p)], productIds: [p.id] });
+  });
+
   it("leaves spec-wide targets empty when several products are saved", async () => {
     const brandId = await teamBrand();
     await upsertProduct(owner, brandId, oil);
