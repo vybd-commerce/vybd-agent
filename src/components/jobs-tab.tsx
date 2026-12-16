@@ -18,8 +18,11 @@ function humanize(key: string) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+// Spec fields Vybd keeps for itself: not shown and not editable. The edit keeps their current values.
+const INTERNAL_SPEC_KEYS = new Set(["productIds"]);
+
 export function SpecView({ spec }: { spec: Record<string, unknown> }) {
-  const entries = Object.entries(spec).filter(([, v]) => (Array.isArray(v) ? v.length : v !== "" && v != null));
+  const entries = Object.entries(spec).filter(([k, v]) => !INTERNAL_SPEC_KEYS.has(k) && (Array.isArray(v) ? v.length : v !== "" && v != null));
   return (
     <dl className="space-y-2">
       {entries.map(([k, v]) => (
@@ -35,7 +38,7 @@ export function SpecView({ spec }: { spec: Record<string, unknown> }) {
 
 function SpecEditor({ job, onDone }: { job: JobView; onDone: () => void }) {
   const [draft, setDraft] = useState<Record<string, string>>(() =>
-    Object.fromEntries(Object.entries(job.spec).map(([k, v]) => [k, Array.isArray(v) ? v.join("\n") : String(v ?? "")])),
+    Object.fromEntries(Object.entries(job.spec).filter(([k]) => !INTERNAL_SPEC_KEYS.has(k)).map(([k, v]) => [k, Array.isArray(v) ? v.join("\n") : String(v ?? "")])),
   );
   const [pending, start] = useTransition();
   const [error, setError] = useState<string | null>(null);

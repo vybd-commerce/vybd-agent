@@ -8,12 +8,27 @@ const RENDERINGS: SpecTargets[] = [false, true].flatMap((materials) =>
   [false, true].flatMap((moq) => [false, true].map((unitCost) => ({ materials, moq, unitCost }))),
 );
 
+/** A line is our own rendering of a saved product, under any combination of spec-wide overrides. */
+const isRenderingOf = (p: ProductView, line: string) => RENDERINGS.some((omit) => describeProduct(p, omit) === line);
+
 /**
- * A line stands for a saved product when it is the product's name or one of our own renderings of it, so lines
- * re-render as the spec changes. A line someone rewrote by hand matches neither and is kept as typed.
+ * The saved product behind each product line, or null for free text. An unchanged line from the previous spec keeps
+ * its product by ID, so it still re-renders after the catalog entry changes. Other lines resolve by exact name, then
+ * by our current rendering. A line someone rewrote by hand matches none and is kept as typed.
  */
-function isLineFor(p: ProductView, line: string) {
-  return line.toLowerCase() === p.name.toLowerCase() || RENDERINGS.some((omit) => describeProduct(p, omit) === line);
+function resolveLines(lines: string[], products: ProductView[], previous?: Partial<SuppliersSpec>) {
+  const byId = new Map(products.map((p) => [p.id, p]));
+  const norm = (s: string) => s.replace(/\s+/g, " ").toLowerCase();
+  const kept = (previous?.products ?? []).map((line, i) => ({ line, id: previous?.productIds?.[i] ?? null }));
+  return lines.map((line) => {
+    const prior = kept.findIndex((k) => k.id && k.line === line);
+    const id = prior >= 0 ? kept.splice(prior, 1)[0].id : null;
+    const saved =
+      (id && byId.get(id)) ||
+      products.find((p) => norm(p.name) === norm(line)) ||
+      products.find((p) => isRenderingOf(p, line));
+    return { line, saved };
+  });
 }
 
 export const suppliersSpecSchema = z.object({
@@ -31,6 +46,10 @@ export const suppliersSpecSchema = z.object({
     .default([])
     .describe("e.g. 'Private label', 'GMP certified', 'US-ready labels'."),
   notes: z.string().default(""),
+  productIds: z
+    .array(z.string().uuid().nullable())
+    .default([])
+    .describe("Set by Vybd: the saved product behind each products line, or null for free text. Don't send it."),
 });
 export type SuppliersSpec = z.infer<typeof suppliersSpecSchema>;
 
@@ -70,16 +89,18 @@ export const findSuppliers: JobTypeDef<SuppliersSpec, SuppliersResult> = {
     }),
   // Runs on every quote and spec edit. Saved targets live only in the product lines; spec-wide materials, MOQ and
   // unit cost hold only values someone set, and each one set replaces that target in every line, so they never disagree.
-  withProducts: (spec, products) => {
+  withProducts: (spec, products, previous) => {
     const omit: SpecTargets = { materials: Boolean(spec.materials), moq: Boolean(spec.moq), unitCost: Boolean(spec.targetUnitCost) };
-    const lines = spec.products
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((line) => {
-        const saved = products.find((p) => isLineFor(p, line));
-        return saved ? describeProduct(saved, omit) : line;
-      });
-    return { ...spec, products: [...new Set(lines)] };
+    const lines = spec.products.map((line) => line.trim()).filter(Boolean);
+    // Saved products dedupe by ID, so two products whose lines read alike both stay; free text dedupes by its text.
+    const seen = new Set<string>();
+    const out = resolveLines(lines, products, previous).flatMap(({ line, saved }) => {
+      const key = saved ? `id:${saved.id}` : `text:${line}`;
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return [{ line: saved ? describeProduct(saved, omit) : line, id: saved?.id ?? null }];
+    });
+    return { ...spec, products: out.map((o) => o.line), productIds: out.map((o) => o.id) };
   },
   quote: () => PRICES.find_suppliers,
   steps: [

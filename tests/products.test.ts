@@ -5,7 +5,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { and, eq } from "drizzle-orm";
 import { db, schema, sql } from "@/db";
 import { createMcpServer } from "@/lib/mcp/server";
-import { describeProduct, MAX_PRODUCTS, toCents } from "@/lib/products";
+import { describeProduct, MAX_PRODUCTS, productFieldsSchema, toCents } from "@/lib/products";
 import { ALL_SCOPES, type Scope } from "@/lib/scopes";
 import { createBrand, withBrandLock } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
@@ -56,7 +56,18 @@ const oil = {
 
 it("converts every whole-cent amount to the exact cents", () => {
   // Inputs are whole cents (the schema rejects fractions), so float noise like 19.99 * 100 = 1998.99… must not cost a cent.
-  for (let cents = 0; cents <= 200_000; cents++) expect(toCents(cents / 100)).toBe(cents);
+  const cost = productFieldsSchema.shape.targetUnitCost;
+  // Validation must accept every whole-cent amount despite float error, as a number and as text, and store it exactly.
+  const wrong: number[] = [];
+  for (let cents = 0; cents <= 200_000; cents++) {
+    const amount = cents / 100;
+    for (const input of [amount, amount.toFixed(2)]) {
+      const parsed = cost.safeParse(input);
+      if (!parsed.success || toCents(parsed.data!) !== cents) wrong.push(cents);
+    }
+  }
+  expect(wrong).toEqual([]);
+  expect(toCents(cost.parse(999_999.99)!)).toBe(99_999_999);
 });
 
 describe("products service", () => {
@@ -330,6 +341,50 @@ describe("find_suppliers specs", () => {
     // An explicit value survives a product swap; a line the founder wrote by hand stays as typed.
     const kept = await updateJobSpec(owner, job.id, { moq: "200 units", products: ["Shampoo Bar", "Scalp oil 50ml, but in 30 ml"] });
     expect(kept.spec).toMatchObject({ moq: "200 units", products: ["Shampoo Bar", "Scalp oil 50ml, but in 30 ml"] });
+  });
+
+  // What Edit spec sends back: every field it shows, without the product IDs Vybd keeps for itself.
+  const editorFields = (spec: Record<string, unknown>) => Object.fromEntries(Object.entries(spec).filter(([k]) => k !== "productIds"));
+
+  it("keeps a quote's lines tied to their saved products after the catalog entry changes", async () => {
+    const brandId = await teamBrand();
+    const p = await upsertProduct(owner, brandId, oil);
+    const job = await quoteJob(owner, brandId, "find_suppliers");
+    expect(job.spec).toMatchObject({ products: [describeProduct(p)], productIds: [p.id] });
+
+    // The saved MOQ changes after the quote, so the quote's line no longer matches any current rendering.
+    const updated = await upsertProduct(owner, brandId, { productId: p.id, targetMoq: 1000 });
+    const edited = await updateJobSpec(owner, job.id, { ...editorFields(job.spec), moq: "200 units" });
+    expect(edited.spec).toMatchObject({ moq: "200 units", productIds: [p.id] });
+    expect(edited.spec.products).toEqual([describeProduct(updated, { moq: true })]);
+    expect(JSON.stringify(edited.spec.products)).not.toMatch(/MOQ/);
+
+    // Clearing the override brings back the current saved MOQ, not the one the quote started with.
+    const cleared = await updateJobSpec(owner, job.id, { ...editorFields(edited.spec), moq: "" });
+    expect(cleared.spec.products).toEqual([describeProduct(updated)]);
+    expect(describeProduct(updated)).toContain("MOQ 1,000 units");
+
+    // Once the product is deleted, its line stays as it was and is no longer tied to anything.
+    await removeProduct(owner, brandId, p.id);
+    const orphan = await updateJobSpec(owner, job.id, { ...editorFields(cleared.spec), moq: "300 units" });
+    expect(orphan.spec).toMatchObject({ products: cleared.spec.products, productIds: [null] });
+  });
+
+  it("keeps both products when one's name reads like the other's line", async () => {
+    const brandId = await teamBrand();
+    const light = await upsertProduct(owner, brandId, { name: "Oil", description: "Light" });
+    const named = await upsertProduct(owner, brandId, { name: "Oil — Light" });
+    expect(describeProduct(light)).toBe(named.name);
+
+    const all = await quoteJob(owner, brandId, "find_suppliers");
+    expect(all.spec).toMatchObject({ products: ["Oil — Light", "Oil — Light"], productIds: [light.id, named.id] });
+    // Editing the quote keeps both, each still tied to its own product.
+    const edited = await updateJobSpec(owner, all.id, { ...editorFields(all.spec), moq: "200 units" });
+    expect(edited.spec.productIds).toEqual([light.id, named.id]);
+
+    // An exact name wins over another product's line, and one product named twice is one line.
+    const one = await quoteJob(owner, brandId, "find_suppliers", { products: ["oil  —  light", "Oil — Light"] });
+    expect(one.spec).toMatchObject({ products: ["Oil — Light"], productIds: [named.id] });
   });
 
   it("leaves spec-wide targets empty when several products are saved", async () => {

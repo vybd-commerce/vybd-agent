@@ -145,9 +145,9 @@ function productsFor(def: JobTypeDef, brandId: string, tx: Transaction) {
  * Validate a spec and apply the job type's product step. Quotes and spec edits both come through here, so product
  * lines always match the spec they sit in. The result is validated again: the step can drop blank product lines.
  */
-function finalSpec(def: JobTypeDef, input: Record<string, unknown>, products: ProductView[]) {
+function finalSpec(def: JobTypeDef, input: Record<string, unknown>, products: ProductView[], previous?: Record<string, unknown>) {
   const spec = def.specSchema.parse(input);
-  return def.specSchema.parse(def.withProducts ? def.withProducts(spec, products) : spec) as Record<string, unknown>;
+  return def.specSchema.parse(def.withProducts ? def.withProducts(spec, products, previous) : spec) as Record<string, unknown>;
 }
 
 function stripEmpty(input: Record<string, unknown>) {
@@ -163,7 +163,7 @@ export async function updateJobSpec(ctx: Ctx, jobId: string, specInput: Record<s
     if (current.status !== "quoted" && current.status !== "draft") throw new InvalidStateError("Spec can only change before approval");
     const def = jobType(current.type);
     // Re-derive product lines too: a swapped product or a changed MOQ must not leave stale saved details behind.
-    const spec = finalSpec(def, { ...current.spec, ...specInput }, await productsFor(def, brand.id, tx));
+    const spec = finalSpec(def, { ...current.spec, ...specInput }, await productsFor(def, brand.id, tx), current.spec);
     const { priceCents, etaDays } = def.quote(spec);
     await transition(jobId, "quoted", "user", { actorId: ctx.userId, set: { spec, priceCents, etaDays }, note: "Spec edited" }, tx);
   });
