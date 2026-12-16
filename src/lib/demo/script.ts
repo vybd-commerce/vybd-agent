@@ -187,6 +187,45 @@ export const DEMO_CUSTOMER_RESEARCH = {
   ],
 };
 
+export const DEMO_POSITIONING = {
+  competitors: [
+    { name: "Vegamour", position: "Plant-based science for visible density", gap: "Sells results; says little about how the routine feels.", sourceUrl: "https://vegamour.com" },
+    { name: "Nutrafol", position: "Physician-backed supplements", gap: "Medical and expensive, with nothing to enjoy using.", sourceUrl: "https://nutrafol.com" },
+    { name: "Act+Acre", position: "Cold-processed scalp care", gap: "Leads with process and ingredients, not a life stage.", sourceUrl: "https://actandacre.com" },
+    { name: "The Ordinary", position: "Clinical actives at a low price", gap: "Leaves the premium, giftable end open.", sourceUrl: "https://theordinary.com" },
+  ],
+  options: [
+    {
+      name: "The calm ritual",
+      statement: "The calm, refillable scalp ritual for women in their 40s who are done with clinical hair-loss products.",
+      gains: "A lane no competitor leads with, and a reason to keep the bottle on the shelf and refill it.",
+      givesUp: "Buyers who want fast, measurable regrowth claims.",
+    },
+    {
+      name: "After-baby care",
+      statement: "Gentle scalp care made for the months after birth, when hair sheds and most treatments feel too harsh.",
+      gains: "A specific moment with strong word of mouth and an easy gift.",
+      givesUp: "A shorter customer lifetime, and a higher bar for safety evidence.",
+    },
+    {
+      name: "The honest oil",
+      statement: "One scalp oil, five ingredients, no miracle claims, at half the price of the big names.",
+      gains: "Trust with burned-out buyers and a simple story to tell.",
+      givesUp: "Premium margin, and it invites comparison with The Ordinary.",
+    },
+  ],
+  recommendation: "I'd pick The calm ritual: it is the widest gap on the map and it supports a $38 starter kit with refills.",
+  proofPoints: [
+    { claim: "People keep using it past the first month", howToProve: "Give 20 testers a kit and report how many still use it after six weeks." },
+    { claim: "It feels light, not greasy", howToProve: "Collect short video reactions from the same testers and quote them on the product page." },
+  ],
+  sources: [
+    { title: "Vegamour", url: "https://vegamour.com" },
+    { title: "Act+Acre", url: "https://actandacre.com" },
+    { title: "The Ordinary", url: "https://theordinary.com" },
+  ],
+};
+
 export const DEMO_REPORT = `# Brand research: scalp oil for thinning hair
 
 ## Market

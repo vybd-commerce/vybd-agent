@@ -79,4 +79,24 @@ describe("demo interview", () => {
     });
     expect(quoted).toEqual([{ type: "customer_research" }]);
   });
+
+  it("quotes positioning on explicit requests but not on a bare mention", async () => {
+    const brand = await createBrand(ctx, { name: "Demo Positioning" });
+    const quotedFor = async (text: string) => {
+      const quoted: unknown[] = [];
+      await runDemoTurn({
+        ctx,
+        brandId: brand.id,
+        text,
+        say: async () => {},
+        call: async (name, input) => {
+          if (name === "quote_job") quoted.push(input.type);
+        },
+      });
+      return quoted;
+    };
+    expect(await quotedFor("Run positioning")).toEqual(["positioning"]);
+    expect(await quotedFor("start a positioning job")).toEqual(["positioning"]);
+    expect(await quotedFor("premium positioning")).toEqual([]);
+  });
 });

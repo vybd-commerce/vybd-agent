@@ -60,7 +60,7 @@ export const findSuppliers: JobTypeDef<SuppliersSpec, SuppliersResult> = {
   fulfillerLabel: "Vybd sourcing operator",
   specSchema: suppliersSpecSchema as z.ZodType<SuppliersSpec>,
   resultSchema: suppliersResultSchema as z.ZodType<SuppliersResult>,
-  draftSpec: (brief, products) =>
+  draftSpec: (brief, products = []) =>
     suppliersSpecSchema.parse({
       // Names only: withProducts renders the lines once the caller's fields are merged in.
       products: products.length ? products.map((p) => p.name) : [brief.oneLiner || "Core product"],

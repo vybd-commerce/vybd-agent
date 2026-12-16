@@ -1,5 +1,6 @@
 import type { z } from "zod";
 import type { BriefFields } from "@/lib/brief";
+import type { BuilderClaim } from "@/lib/builder/client";
 import type { ProductView } from "@/lib/products";
 import type { ProposedEdit } from "@/lib/types";
 
@@ -39,6 +40,7 @@ export type SharePageFeedback = {
 
 export type ResearchTaskContext = {
   feedback?: SharePageFeedback | null;
+  claims?: BuilderClaim[];
 };
 
 export type ResearchTask = {
@@ -64,7 +66,7 @@ export type JobTypeDef<Spec = Record<string, unknown>, Result = Record<string, u
   specSchema: z.ZodType<Spec>;
   resultSchema: z.ZodType<Result>;
   /** Spec fields drafted from the brief and the brand's saved products; the caller's fields win. */
-  draftSpec: (brief: BriefFields, products: ProductView[]) => Spec;
+  draftSpec: (brief: BriefFields, products?: ProductView[]) => Spec;
   /** Runs on the merged spec of every quote and spec edit, e.g. to render saved details for the products named. */
   withProducts?: (spec: Spec, products: ProductView[]) => Spec;
   quote: (spec: Spec) => { priceCents: number; etaDays: number };
@@ -74,6 +76,8 @@ export type JobTypeDef<Spec = Record<string, unknown>, Result = Record<string, u
   /** Which progress step each status implies. */
   statusStep: Partial<Record<JobStatus, string>>;
   deliveryForm: DeliveryForm;
+  /** Saved evidence `researchTask` needs beyond the spec. The caller has already checked brand access. */
+  loadTaskContext?: (brandId: string) => Promise<ResearchTaskContext>;
   /** Same work as `run`, handed to the founder's own assistant when there is no server-side model. */
   researchTask?: (spec: Spec, context?: ResearchTaskContext) => ResearchTask;
   /** Agent part of the work. Absent for operator-only jobs. */
