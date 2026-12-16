@@ -11,6 +11,7 @@ import { getOrCreateInvite } from "@/lib/services/invites";
 import { approveJob, getJob, listJobs, quoteJob, submitHostResult, type JobView } from "@/lib/services/jobs";
 import { addLaneTask, claimLane, listLanes, releaseLane, setLaneTaskDone } from "@/lib/services/lanes";
 import { listProducts, removeProduct, upsertProduct } from "@/lib/services/products";
+import { getReadiness } from "@/lib/services/readiness";
 import { MAX_PRODUCTS, productFieldsSchema } from "@/lib/products";
 import { type Scope, SCOPES } from "@/lib/scopes";
 
@@ -311,6 +312,14 @@ export const TOOLS = [
     brandScoped: true,
     handler: async ({ brandId, taskId, done }, { ctx }) => setLaneTaskDone(ctx, taskId, done, brandId),
     headline: (task) => `Marked “${oneLine(task.title)}” ${task.done ? "complete" : "incomplete"}.`,
+  }),
+  tool({
+    name: "get_readiness",
+    scope: "brand:read",
+    description: "Check whether a brand is ready for supply chain handoff. Returns pass or fail for each rule and the next action.",
+    input: z.object({ brandId }),
+    brandScoped: true,
+    handler: async ({ brandId }, { ctx }) => getReadiness(ctx, brandId),
   }),
   tool({
     name: "list_products",
