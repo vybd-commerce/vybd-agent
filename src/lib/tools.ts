@@ -168,7 +168,7 @@ export const TOOLS = [
         .record(z.string(), z.unknown())
         .optional()
         .describe(
-          "market_snapshot: {market, notes}. customer_research: {market, notes}. find_suppliers: {products[], materials, moq, targetUnitCost, regions[], mustHaves[], notes}; omit products to source every product from list_products, or name some of them and their saved details are filled in. brand_research: {}.",
+          "market_snapshot: {market, notes}. customer_research: {market, notes}. find_suppliers: {products[], materials, moq, targetUnitCost, regions[], mustHaves[], notes}; omit products to source every product from list_products, or name some of them and their saved details are filled in. materials, moq and targetUnitCost apply to every product and replace that saved target in each product line; leave them empty to use the saved ones. brand_research: {}.",
         ),
     }),
     brandScoped: true,

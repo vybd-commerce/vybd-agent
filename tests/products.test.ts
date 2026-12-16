@@ -11,7 +11,7 @@ import { createBrand, withBrandLock } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
 import { latestConversation } from "@/lib/services/conversations";
 import { acceptInvite, getOrCreateInvite } from "@/lib/services/invites";
-import { quoteJob } from "@/lib/services/jobs";
+import { quoteJob, updateJobSpec } from "@/lib/services/jobs";
 import { listProducts, removeProduct, upsertProduct } from "@/lib/services/products";
 import { runTool } from "@/lib/tools";
 
@@ -54,8 +54,9 @@ const oil = {
   referenceLinks: ["https://example.com/oil"],
 };
 
-it("converts dollars to cents without float drift", () => {
-  expect([toCents(1.005), toCents(4.5), toCents(0.29), toCents(19.99), toCents(0)]).toEqual([101, 450, 29, 1999, 0]);
+it("converts every whole-cent amount to the exact cents", () => {
+  // Inputs are whole cents (the schema rejects fractions), so float noise like 19.99 * 100 = 1998.99… must not cost a cent.
+  for (let cents = 0; cents <= 200_000; cents++) expect(toCents(cents / 100)).toBe(cents);
 });
 
 describe("products service", () => {
@@ -113,6 +114,19 @@ describe("products service", () => {
     const p = await upsertProduct(owner, brandId, { name: "Scalp\noil", description: "Line one\n\nline two" });
     expect(p.name).toBe("Scalp oil");
     expect(describeProduct(p)).toBe("Scalp oil — Line one line two");
+  });
+
+  it("rejects fractions of a cent instead of rounding them", async () => {
+    const brandId = await teamBrand();
+    for (const bad of [10.075, 1.005, 0.001, "10.075", "$1,250.505"]) {
+      await expect(upsertProduct(owner, brandId, { name: "X", targetUnitCost: bad })).rejects.toThrow("whole cents");
+      await expect(upsertProduct(owner, brandId, { name: "X", targetRetailPrice: bad })).rejects.toThrow("whole cents");
+    }
+    expect(await listProducts(owner, brandId)).toHaveLength(0);
+    const p = await upsertProduct(owner, brandId, { name: "X", targetUnitCost: 10.07, targetRetailPrice: "$10.08" });
+    expect(p).toMatchObject({ targetUnitCost: 10.07, targetRetailPrice: 10.08 });
+    const [row] = await db.select().from(schema.products).where(eq(schema.products.id, p.id));
+    expect(row).toMatchObject({ targetUnitCostCents: 1007, targetRetailPriceCents: 1008 });
   });
 
   it("reads commas only as thousands grouping, and a dollar sign only on money", async () => {
@@ -260,36 +274,65 @@ describe("find_suppliers specs", () => {
     expect(job.spec.products).toEqual(["Core product"]);
   });
 
-  it("drafts every saved product with its details, and spec-wide targets from a single product", async () => {
+  it("drafts one line per saved product with its saved details, and no spec-wide targets of its own", async () => {
     const brandId = await teamBrand();
     const p = await upsertProduct(owner, brandId, oil);
     const job = await quoteJob(owner, brandId, "find_suppliers");
-    expect(job.spec).toMatchObject({
-      products: [describeProduct(p)],
-      materials: oil.materials,
-      moq: "500 units",
-      targetUnitCost: "$4.50",
-    });
+    // The saved targets live in the product line only; spec-wide fields hold only values someone set.
+    expect(job.spec).toMatchObject({ products: [describeProduct(p)], materials: "", moq: "", targetUnitCost: "" });
     expect(describeProduct(p)).toBe(
       "Scalp oil 50ml — Lightweight pre-wash oil; materials: Rosemary and jojoba oil; size: 50 ml amber glass, 120 g; target unit cost $4.50; MOQ 500 units; retail $28; references: https://example.com/oil",
     );
-  });
-
-  it("takes spec-wide targets only from the products the quote sources", async () => {
-    const brandId = await teamBrand();
-    await upsertProduct(owner, brandId, oil);
-    // The only saved product is Oil, but this quote is for something else: none of Oil's targets apply.
+    // A quote for something else carries nothing of Oil's.
     const other = await quoteJob(owner, brandId, "find_suppliers", { products: ["Shampoo bar"] });
     expect(other.spec).toMatchObject({ products: ["Shampoo bar"], materials: "", moq: "", targetUnitCost: "" });
-    // Oil named alone gets its targets, but a value the caller sent wins.
-    const named = await quoteJob(owner, brandId, "find_suppliers", { products: ["scalp oil 50ml"], moq: "200 units" });
-    expect(named.spec).toMatchObject({ materials: oil.materials, moq: "200 units", targetUnitCost: "$4.50" });
-    // Oil plus an unsaved product: targets would differ per line, so none are filled.
-    const mixed = await quoteJob(owner, brandId, "find_suppliers", { products: ["Scalp oil 50ml", "Shampoo bar"] });
-    expect(mixed.spec).toMatchObject({ materials: "", moq: "", targetUnitCost: "" });
   });
 
-  it("leaves spec-wide targets empty when several products differ", async () => {
+  it("drops a saved target from the product line when the spec sets that target explicitly", async () => {
+    const brandId = await teamBrand();
+    await upsertProduct(owner, brandId, oil);
+    // MOQ only: the line keeps materials and unit cost, but no longer says "MOQ 500 units" beside an MOQ of 200.
+    const moq = await quoteJob(owner, brandId, "find_suppliers", { moq: "200 units" });
+    expect(moq.spec).toMatchObject({ moq: "200 units", materials: "", targetUnitCost: "" });
+    expect(moq.spec.products).toEqual([
+      "Scalp oil 50ml — Lightweight pre-wash oil; materials: Rosemary and jojoba oil; size: 50 ml amber glass, 120 g; target unit cost $4.50; retail $28; references: https://example.com/oil",
+    ]);
+    // All three set: none of the saved values the spec overrides are left in the line.
+    const all = await quoteJob(owner, brandId, "find_suppliers", {
+      products: ["scalp oil 50ml"],
+      moq: "200 units",
+      materials: "Organic jojoba only",
+      targetUnitCost: "$3",
+    });
+    expect(all.spec).toMatchObject({ moq: "200 units", materials: "Organic jojoba only", targetUnitCost: "$3" });
+    expect(all.spec.products).toEqual([
+      "Scalp oil 50ml — Lightweight pre-wash oil; size: 50 ml amber glass, 120 g; retail $28; references: https://example.com/oil",
+    ]);
+  });
+
+  it("re-derives product lines when a quote's spec is edited, and keeps explicit values", async () => {
+    const brandId = await teamBrand();
+    const p = await upsertProduct(owner, brandId, oil);
+    const job = await quoteJob(owner, brandId, "find_suppliers");
+
+    // Edit spec replaces Oil with Shampoo Bar, sending every field back the way the spec editor does.
+    const swapped = await updateJobSpec(owner, job.id, { ...job.spec, products: ["Shampoo Bar"] });
+    expect(swapped.spec).toMatchObject({ products: ["Shampoo Bar"], materials: "", moq: "", targetUnitCost: "" });
+    expect(JSON.stringify(swapped.spec)).not.toMatch(/Rosemary|500|4\.50/);
+
+    // Setting an MOQ on an Oil quote takes Oil's saved MOQ out of its line; clearing it puts it back.
+    const set = await updateJobSpec(owner, job.id, { products: [describeProduct(p)], moq: "300 units" });
+    expect(set.spec.moq).toBe("300 units");
+    expect(set.spec.products).toEqual([describeProduct(p, { moq: true })]);
+    const cleared = await updateJobSpec(owner, job.id, { ...set.spec, moq: "" });
+    expect(cleared.spec).toMatchObject({ moq: "", products: [describeProduct(p)] });
+
+    // An explicit value survives a product swap; a line the founder wrote by hand stays as typed.
+    const kept = await updateJobSpec(owner, job.id, { moq: "200 units", products: ["Shampoo Bar", "Scalp oil 50ml, but in 30 ml"] });
+    expect(kept.spec).toMatchObject({ moq: "200 units", products: ["Shampoo Bar", "Scalp oil 50ml, but in 30 ml"] });
+  });
+
+  it("leaves spec-wide targets empty when several products are saved", async () => {
     const brandId = await teamBrand();
     await upsertProduct(owner, brandId, oil);
     await upsertProduct(owner, brandId, { name: "Serum", targetMoq: 1000 });
@@ -303,9 +346,9 @@ describe("find_suppliers specs", () => {
     const p = await upsertProduct(owner, brandId, oil);
     await upsertProduct(owner, brandId, { name: "Serum" });
     const job = await quoteJob(member, brandId, "find_suppliers", { products: ["scalp oil 50ml", "Shampoo bar"], moq: "200 units" });
-    expect(job.spec).toMatchObject({ products: [describeProduct(p), "Shampoo bar"], moq: "200 units" });
-    // Naming one product twice yields one line.
-    const twice = await quoteJob(member, brandId, "find_suppliers", { products: ["Serum", "serum "] });
+    expect(job.spec).toMatchObject({ products: [describeProduct(p, { moq: true }), "Shampoo bar"], moq: "200 units" });
+    // Naming one product twice yields one line; blank lines are dropped.
+    const twice = await quoteJob(member, brandId, "find_suppliers", { products: ["Serum", "serum ", "  "] });
     expect(twice.spec.products).toEqual(["Serum"]);
   });
 });

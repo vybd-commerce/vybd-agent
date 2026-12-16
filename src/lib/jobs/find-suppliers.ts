@@ -1,14 +1,28 @@
 import { z } from "zod";
-import { describeProduct, formatMoq, formatUsd } from "@/lib/products";
+import { describeProduct, type ProductView, type SpecTargets } from "@/lib/products";
 import { PRICES } from "./prices";
 import type { JobTypeDef } from "./types";
+
+// Every way a saved product's line can be rendered, depending on which targets the spec overrides.
+const RENDERINGS: SpecTargets[] = [false, true].flatMap((materials) =>
+  [false, true].flatMap((moq) => [false, true].map((unitCost) => ({ materials, moq, unitCost }))),
+);
+
+/**
+ * A line stands for a saved product when it is the product's name or one of our own renderings of it, so lines
+ * re-render as the spec changes. A line someone rewrote by hand matches neither and is kept as typed.
+ */
+function isLineFor(p: ProductView, line: string) {
+  return line.toLowerCase() === p.name.toLowerCase() || RENDERINGS.some((omit) => describeProduct(p, omit) === line);
+}
 
 export const suppliersSpecSchema = z.object({
   products: z
     .array(z.string())
     .min(1)
     .describe("Products to source, one line each with their saved details, e.g. ['Hair oil 50ml — materials: rosemary oil; MOQ 500 units']."),
-  materials: z.string().default("").describe("Formulation or materials requirements."),
+  // The three below apply to every product and replace that saved target in the product lines.
+  materials: z.string().default("").describe("Formulation or materials requirements for every product."),
   moq: z.string().default("").describe("Max minimum order quantity the founder can handle, e.g. '500 units'."),
   targetUnitCost: z.string().default("").describe("Target landed cost per unit, e.g. '$6'."),
   regions: z.array(z.string()).default([]).describe("Preferred manufacturing regions."),
@@ -48,31 +62,24 @@ export const findSuppliers: JobTypeDef<SuppliersSpec, SuppliersResult> = {
   resultSchema: suppliersResultSchema as z.ZodType<SuppliersResult>,
   draftSpec: (brief, products) =>
     suppliersSpecSchema.parse({
-      products: products.length ? products.map(describeProduct) : [brief.oneLiner || "Core product"],
+      // Names only: withProducts renders the lines once the caller's fields are merged in.
+      products: products.length ? products.map((p) => p.name) : [brief.oneLiner || "Core product"],
       regions: ["US", "China"],
       mustHaves: ["Private label", "US-ready labels"],
       notes: brief.positioning ? `Positioning: ${brief.positioning}` : "",
     }),
-  // Runs on the final spec, so defaults follow the products actually being sourced, not every saved one.
+  // Runs on every quote and spec edit. Saved targets live only in the product lines; spec-wide materials, MOQ and
+  // unit cost hold only values someone set, and each one set replaces that target in every line, so they never disagree.
   withProducts: (spec, products) => {
-    // Each line is a saved product (named by the caller, or a drafted line) or free text for something unsaved.
-    const picked = [
-      ...new Set(
-        spec.products.map(
-          (line) => products.find((p) => p.name.toLowerCase() === line.trim().toLowerCase() || describeProduct(p) === line) ?? line.trim(),
-        ),
-      ),
-    ];
-    // Spec-wide targets come only from a saved product that is the whole selection; with several they differ
-    // per line, and an unsaved product has none. The caller's own values always win.
-    const only = picked.length === 1 && typeof picked[0] !== "string" ? picked[0] : undefined;
-    return {
-      ...spec,
-      products: [...new Set(picked.map((p) => (typeof p === "string" ? p : describeProduct(p))))],
-      materials: spec.materials || only?.materials || "",
-      moq: spec.moq || (only?.targetMoq != null ? formatMoq(only.targetMoq) : ""),
-      targetUnitCost: spec.targetUnitCost || (only?.targetUnitCost != null ? formatUsd(only.targetUnitCost) : ""),
-    };
+    const omit: SpecTargets = { materials: Boolean(spec.materials), moq: Boolean(spec.moq), unitCost: Boolean(spec.targetUnitCost) };
+    const lines = spec.products
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const saved = products.find((p) => isLineFor(p, line));
+        return saved ? describeProduct(saved, omit) : line;
+      });
+    return { ...spec, products: [...new Set(lines)] };
   },
   quote: () => PRICES.find_suppliers,
   steps: [

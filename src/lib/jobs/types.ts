@@ -65,7 +65,7 @@ export type JobTypeDef<Spec = Record<string, unknown>, Result = Record<string, u
   resultSchema: z.ZodType<Result>;
   /** Spec fields drafted from the brief and the brand's saved products; the caller's fields win. */
   draftSpec: (brief: BriefFields, products: ProductView[]) => Spec;
-  /** Runs on the merged spec, e.g. to fill in saved details for products the caller named. */
+  /** Runs on the merged spec of every quote and spec edit, e.g. to render saved details for the products named. */
   withProducts?: (spec: Spec, products: ProductView[]) => Spec;
   quote: (spec: Spec) => { priceCents: number; etaDays: number };
   /** Throws (InvalidStateError) when the brand can't take this job yet. Runs before quoting. */
