@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 import { db, schema, sql } from "@/db";
 import { createBrand } from "@/lib/services/brands";
 import type { Ctx } from "@/lib/services/context";
 import { acceptInvite, getOrCreateInvite } from "@/lib/services/invites";
-import { acceptJob, approveJob, cancelJob, getJob, listJobs, markJobPaid, operatorDeliver, postJobMessage, quoteJob } from "@/lib/services/jobs";
+import { acceptJob, approveJob, cancelJob, getJob, listJobs, markJobPaid, operatorDeliver, postJobMessage, quoteJob, updateJobSpec } from "@/lib/services/jobs";
 import { runTool } from "@/lib/tools";
 
 let owner: Ctx;
@@ -81,13 +82,53 @@ describe("job threads", () => {
     const toolRes = await runTool("get_job", { jobId: job.id }, { ctx: priya, surface: "web" });
     expect(toolRes.ok).toBe(true);
     if (toolRes.ok) {
-      expect((toolRes.result as { messages: Array<{ from: string; text: string }> }).messages).toEqual([
-        { from: "Owner", text: "Can we prioritize US suppliers?" },
-        { from: "Priya", text: "Also check 500 unit MOQ." },
-        { from: blankLocal, text: "Recyclable glass bottles please." },
-        { from: "operator", text: "Got it, reaching out today." },
+      expect((toolRes.result as { messages: Array<{ from: string; author: string | null; text: string }> }).messages).toEqual([
+        { from: "user", author: "Owner", text: "Can we prioritize US suppliers?" },
+        { from: "user", author: "Priya", text: "Also check 500 unit MOQ." },
+        { from: "user", author: blankLocal, text: "Recyclable glass bottles please." },
+        { from: "operator", author: null, text: "Got it, reaching out today." },
       ]);
     }
+  });
+
+  it("lets an operator who is also a brand member reply as operator only with asOperator, and blocks spoofing", async () => {
+    const brand = await createBrand(owner, { name: "Dual Role Brand" });
+    const { token } = await getOrCreateInvite(owner, brand.id);
+    await acceptInvite(priya, token);
+    await acceptInvite(operator, token);
+
+    const job = await quoteJob(priya, brand.id, "find_suppliers", { products: ["Toner"] });
+    await approveJob(owner, job.id);
+    await markJobPaid(job.id, `pi_${randomUUID()}`);
+
+    await expect(postJobMessage(priya, job.id, "Pretending to be staff", { asOperator: true })).rejects.toMatchObject({ status: 403 });
+    await postJobMessage(operator, job.id, "Posting from brand workspace");
+    await postJobMessage(operator, job.id, "Posting from ops console", { asOperator: true });
+
+    const fetched = await getJob(owner, job.id);
+    const messages = fetched.events.filter((e) => e.kind === "message");
+    expect(messages.map((m) => ({ actor: m.actor, authorName: m.authorName, text: m.payload.text }))).toEqual([
+      { actor: "user", authorName: "Ops Staff", text: "Posting from brand workspace" },
+      { actor: "operator", authorName: null, text: "Posting from ops console" },
+    ]);
+  });
+
+  it("rejects stale checkout sessions after a quote spec edit", async () => {
+    const brand = await createBrand(owner, { name: "Stale Checkout Brand" });
+    const { token } = await getOrCreateInvite(owner, brand.id);
+    await acceptInvite(priya, token);
+
+    const job = await quoteJob(priya, brand.id, "find_suppliers", { products: ["Cleanser"] });
+    await db.update(schema.jobs).set({ stripeCheckoutSession: "cs_old_session" }).where(eq(schema.jobs.id, job.id));
+
+    await updateJobSpec(priya, job.id, { products: ["Cleanser 200ml"] });
+    const afterEdit = await getJob(owner, job.id);
+    expect(afterEdit.stripeCheckoutSession).toBeNull();
+
+    await markJobPaid(job.id, "pi_stale_payment", { sessionId: "cs_old_session" });
+    const afterStaleWebhook = await getJob(owner, job.id);
+    expect(afterStaleWebhook.status).toBe("quoted");
+    expect(afterStaleWebhook.events.some((e) => String(e.payload.note ?? "").includes("outdated quote"))).toBe(true);
   });
 
   it("keeps approve, pay, cancel and accept owner-only", async () => {

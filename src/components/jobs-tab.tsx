@@ -196,12 +196,20 @@ export function JobThread({ job, asOperator, viewerId }: { job: JobView; asOpera
       {messages.length > 0 && (
         <ul className="mb-3 space-y-2">
           {messages.map((m) => {
-            const isMine = asOperator ? m.actor === "operator" : m.actor === "user" && (!viewerId || m.actorId === viewerId);
-            const author = m.actor === "operator" ? "Operator" : (m.authorName ?? (m.actorId ? "Former member" : "Founder"));
+            const isStaff = m.actor === "operator";
+            const isMine = asOperator ? isStaff : m.actor === "user" && (!viewerId || m.actorId === viewerId);
+            const author = isStaff ? "Operator" : (m.authorName ?? (m.actorId ? "Former member" : "Founder"));
             return (
               <li key={m.id} className={`flex ${isMine ? "justify-end" : ""}`}>
                 <div className={`max-w-[85%] rounded-xl px-3 py-1.5 ${isMine ? "bg-subtle" : "border border-line"}`}>
-                  <p className="text-[11px] text-ink-3">{author}</p>
+                  <p className="flex items-center gap-1.5 text-[11px] text-ink-3">
+                    <span>{author}</span>
+                    {isStaff && (
+                      <span className="rounded bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] font-medium tracking-wide text-accent-text uppercase">
+                        Vybd staff
+                      </span>
+                    )}
+                  </p>
                   <p className="whitespace-pre-wrap">{String(m.payload.text)}</p>
                 </div>
               </li>
@@ -215,7 +223,7 @@ export function JobThread({ job, asOperator, viewerId }: { job: JobView; asOpera
           const t = text.trim();
           if (!t) return;
           start(async () => {
-            const res = await postJobMessageAction(job.id, t);
+            const res = await postJobMessageAction(job.id, t, { asOperator });
             if (!res.ok) return setError(res.error);
             setText("");
             setError(null);

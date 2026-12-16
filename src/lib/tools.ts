@@ -87,7 +87,7 @@ function summarizeJob(
     messages: job.events
       .filter((e) => e.kind === "message")
       .slice(-5)
-      .map((e) => ({ from: e.actor === "user" && e.authorName ? e.authorName : e.actor, text: e.payload.text })),
+      .map((e) => ({ from: e.actor, author: e.authorName ?? null, text: e.payload.text })),
     result: job.result,
     ...(task && {
       researchTask: {

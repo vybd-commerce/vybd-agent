@@ -4,7 +4,7 @@ import { db, schema, type Transaction } from "@/db";
 import { briefFieldsSchema } from "@/lib/brief";
 import { canTransition, reachedStepIndex, jobType } from "@/lib/jobs/registry";
 import type { JobStatus } from "@/lib/jobs/types";
-import { appUrl, devCheckoutAllowed, stripe } from "@/lib/stripe";
+import { appUrl, devCheckoutAllowed, stripe, stripeConfigured } from "@/lib/stripe";
 import type { MessageAttachments } from "@/lib/types";
 import { type Ctx, ForbiddenError, InvalidStateError, NotFoundError } from "./context";
 import { advanceStage, getBrand, getMemberBrand, getOwnedBrand, isMember, memberName, withBrandLock, withMemberBrandLock, withOwnedBrandLock } from "./brands";
@@ -153,9 +153,26 @@ function stripEmpty(input: Record<string, unknown>) {
   );
 }
 
+function quoteUnchanged(before: Job, current: Job) {
+  return (
+    current.updatedAt.getTime() === before.updatedAt.getTime() &&
+    current.priceCents === before.priceCents &&
+    JSON.stringify(current.spec) === JSON.stringify(before.spec)
+  );
+}
+
+async function expireCheckoutSession(sessionId: string | null | undefined) {
+  if (!sessionId || !stripeConfigured()) return;
+  try {
+    await stripe().checkout.sessions.expire(sessionId);
+  } catch (err) {
+    console.warn(`[stripe] Failed to expire checkout session ${sessionId}:`, err);
+  }
+}
+
 export async function updateJobSpec(ctx: Ctx, jobId: string, specInput: Record<string, unknown>) {
   const job = await loadJob(jobId);
-  await withMemberBrandLock(ctx, job.brandId, async (tx) => {
+  const staleSessionId = await withMemberBrandLock(ctx, job.brandId, async (tx) => {
     const current = await loadJob(jobId, tx);
     if (current.status !== "quoted" && current.status !== "draft") throw new InvalidStateError("Spec can only change before approval");
     const def = jobType(current.type);
@@ -168,7 +185,9 @@ export async function updateJobSpec(ctx: Ctx, jobId: string, specInput: Record<s
       { actorId: ctx.userId, set: { spec, priceCents, etaDays, stripeCheckoutSession: null }, note: "Spec edited" },
       tx,
     );
+    return current.stripeCheckoutSession;
   });
+  await expireCheckoutSession(staleSessionId);
   return getJob(ctx, jobId);
 }
 
@@ -183,9 +202,12 @@ export async function approveJob(ctx: Ctx, jobId: string): Promise<{ job: JobVie
 
   // BETA_FREE_JOBS=1: private beta runs every job without checkout.
   if (job.priceCents === 0 || process.env.BETA_FREE_JOBS === "1") {
-    await withOwnedBrandLock(ctx, job.brandId, (tx) =>
-      transition(jobId, "approved", "user", { actorId: ctx.userId, ...(job.priceCents > 0 && { note: "Free during beta" }) }, tx),
-    );
+    await withOwnedBrandLock(ctx, job.brandId, async (tx) => {
+      const current = await loadJob(jobId, tx);
+      if (current.status !== "quoted") throw new InvalidStateError(`Job is ${current.status}; only quoted jobs can be approved`);
+      if (!quoteUnchanged(job, current)) throw new InvalidStateError("Quote changed while approving; retry");
+      await transition(jobId, "approved", "user", { actorId: ctx.userId, ...(current.priceCents > 0 && { note: "Free during beta" }) }, tx);
+    });
     await startJob(jobId);
     return { job: await getJob(ctx, jobId) };
   }
@@ -217,23 +239,87 @@ export async function approveJob(ctx: Ctx, jobId: string): Promise<{ job: JobVie
     checkoutUrl = session.url!;
     sessionId = session.id;
   }
-  await withOwnedBrandLock(ctx, brand.id, async (tx) => {
-    const current = await loadJob(jobId, tx);
-    if (current.status !== "quoted") throw new InvalidStateError(`Job is ${current.status}; only quoted jobs can be approved`);
-    if (current.priceCents !== job.priceCents) throw new InvalidStateError("Quote changed while opening checkout; retry");
-    if (sessionId) {
-      await tx.update(schema.jobs).set({ stripeCheckoutSession: sessionId }).where(eq(schema.jobs.id, jobId));
-    }
-    await addEvent(jobId, "progress", { note: "Checkout opened", checkout: true }, "user", ctx.userId, tx);
-  });
+  let supersededSessionId: string | null = null;
+  try {
+    supersededSessionId = await withOwnedBrandLock(ctx, brand.id, async (tx) => {
+      const current = await loadJob(jobId, tx);
+      if (current.status !== "quoted") throw new InvalidStateError(`Job is ${current.status}; only quoted jobs can be approved`);
+      if (!quoteUnchanged(job, current)) throw new InvalidStateError("Quote changed while opening checkout; retry");
+      const previous = current.stripeCheckoutSession;
+      if (sessionId) {
+        await tx.update(schema.jobs).set({ stripeCheckoutSession: sessionId }).where(eq(schema.jobs.id, jobId));
+      }
+      await addEvent(jobId, "progress", { note: "Checkout opened", checkout: true }, "user", ctx.userId, tx);
+      return sessionId && previous !== sessionId ? previous : null;
+    });
+  } catch (err) {
+    await expireCheckoutSession(sessionId);
+    throw err;
+  }
+  await expireCheckoutSession(supersededSessionId);
   return { job: await getJob(ctx, jobId), checkoutUrl };
 }
 
 /** Called by the Stripe webhook (or the dev checkout) once payment succeeds. Idempotent. */
-export async function markJobPaid(jobId: string, paymentIntent: string | null) {
+export async function markJobPaid(jobId: string, paymentIntent: string | null, opts: { sessionId?: string } = {}) {
   const job = await loadJob(jobId);
-  if (job.status !== "quoted") return job; // already processed
-  await transition(jobId, "approved", "system", { set: { stripePaymentIntent: paymentIntent }, note: "Payment received" });
+  const outcome = await withBrandLock(job.brandId, async (tx) => {
+    const current = await loadJob(jobId, tx);
+    const mismatchedSession = Boolean(opts.sessionId && current.stripeCheckoutSession !== opts.sessionId);
+
+    if (current.status !== "quoted") {
+      if (mismatchedSession && current.stripePaymentIntent !== paymentIntent) {
+        await addEvent(
+          jobId,
+          "progress",
+          { note: "Stale checkout payment rejected", staleSessionId: opts.sessionId, paymentIntent },
+          "system",
+          undefined,
+          tx,
+        );
+        return { kind: "refund" as const, job: current };
+      }
+      return { kind: "already_processed" as const, job: current };
+    }
+
+    if (mismatchedSession) {
+      await addEvent(
+        jobId,
+        "progress",
+        { note: "Payment for an outdated quote was rejected and queued for refund", staleSessionId: opts.sessionId, paymentIntent },
+        "system",
+        undefined,
+        tx,
+      );
+      await notify(current, tx);
+      return { kind: "refund" as const, job: current };
+    }
+
+    const approved = await transition(jobId, "approved", "system", { set: { stripePaymentIntent: paymentIntent }, note: "Payment received" }, tx);
+    return { kind: "approved" as const, job: approved };
+  });
+
+  if (outcome.kind === "refund") {
+    if (paymentIntent && stripeConfigured()) {
+      try {
+        await stripe().refunds.create(
+          {
+            payment_intent: paymentIntent,
+            reason: "requested_by_customer",
+            metadata: { jobId, staleSessionId: opts.sessionId ?? "" },
+          },
+          { idempotencyKey: `stale-refund-${jobId}-${opts.sessionId ?? paymentIntent}` },
+        );
+      } catch (err) {
+        console.error(`[ops] Failed to refund stale payment ${paymentIntent} for job ${jobId}:`, err);
+      }
+    } else {
+      console.warn(`[ops] Rejected stale checkout session ${opts.sessionId} for job ${jobId}; manual refund required if charged`);
+    }
+    return outcome.job;
+  }
+
+  if (outcome.kind === "already_processed") return outcome.job;
   return startJob(jobId);
 }
 
@@ -263,11 +349,13 @@ async function startJob(jobId: string) {
 
 export async function cancelJob(ctx: Ctx, jobId: string) {
   const job = await loadJob(jobId);
-  await withOwnedBrandLock(ctx, job.brandId, async (tx) => {
+  const staleSessionId = await withOwnedBrandLock(ctx, job.brandId, async (tx) => {
     const current = await loadJob(jobId, tx);
     if (!["draft", "quoted"].includes(current.status)) throw new InvalidStateError("Only unpaid jobs can be cancelled here");
-    await transition(jobId, "cancelled", "user", { actorId: ctx.userId }, tx);
+    await transition(jobId, "cancelled", "user", { actorId: ctx.userId, set: { stripeCheckoutSession: null } }, tx);
+    return current.stripeCheckoutSession;
   });
+  await expireCheckoutSession(staleSessionId);
   return getJob(ctx, jobId);
 }
 
@@ -278,14 +366,17 @@ export async function acceptJob(ctx: Ctx, jobId: string) {
 }
 
 /** Message inside the job thread. Brand members and operators both post here. */
-export async function postJobMessage(ctx: Ctx, jobId: string, text: string) {
+export async function postJobMessage(ctx: Ctx, jobId: string, text: string, opts: { asOperator?: boolean } = {}) {
   const job = await loadJob(jobId);
   await withBrandLock(job.brandId, async (tx, brand) => {
     const isTeam = brand.ownerId === ctx.userId || (await isMember(brand.id, ctx.userId, tx));
-    if (!isTeam && ctx.role !== "operator") throw new ForbiddenError("Not allowed");
+    const isOperator = ctx.role === "operator";
+    if (opts.asOperator && !isOperator) throw new ForbiddenError("Operators only");
+    if (!isTeam && !isOperator) throw new ForbiddenError("Not allowed");
+    const actor: Actor = opts.asOperator ? "operator" : isTeam ? "user" : "operator";
     const body = text.trim().slice(0, 4000);
     if (!body) throw new InvalidStateError("Empty message");
-    await addEvent(jobId, "message", { text: body }, isTeam ? "user" : "operator", ctx.userId, tx);
+    await addEvent(jobId, "message", { text: body }, actor, ctx.userId, tx);
     await notify(await loadJob(jobId, tx), tx);
   });
   return getJob(ctx, jobId);

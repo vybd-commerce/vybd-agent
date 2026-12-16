@@ -74,6 +74,16 @@ describe("job thread & owner-only UI", () => {
           id: "e3",
           jobId: "job-1",
           kind: "message",
+          payload: { text: "Member named Operator" },
+          actor: "user",
+          actorId: "member-2",
+          authorName: "Operator",
+          createdAt: now,
+        },
+        {
+          id: "e4",
+          jobId: "job-1",
+          kind: "message",
           payload: { text: "Operator reply" },
           actor: "operator",
           actorId: "op-1",
@@ -87,14 +97,16 @@ describe("job thread & owner-only UI", () => {
     expect(memberHtml).toContain("Owner");
     expect(memberHtml).toContain("Priya");
     expect(memberHtml).toContain("Operator");
-    expect(memberHtml).toMatch(/justify-end[^>]*><div[^>]*><p[^>]*>Priya<\/p>/);
-    expect(memberHtml).not.toMatch(/justify-end[^>]*><div[^>]*><p[^>]*>Owner<\/p>/);
+    expect(memberHtml.match(/Vybd staff/g)).toHaveLength(1);
+    expect(memberHtml).toMatch(/justify-end[^>]*><div[^>]*><p[^>]*><span>Priya<\/span><\/p>/);
+    expect(memberHtml).not.toMatch(/justify-end[^>]*><div[^>]*><p[^>]*><span>Owner<\/span><\/p>/);
 
     const operatorHtml = renderToStaticMarkup(createElement(JobThread, { job, asOperator: true }));
     expect(operatorHtml).toContain("Owner");
     expect(operatorHtml).toContain("Priya");
     expect(operatorHtml).toContain("Operator");
-    expect(operatorHtml).toMatch(/justify-end[^>]*><div[^>]*><p[^>]*>Operator<\/p>/);
+    expect(operatorHtml.match(/Vybd staff/g)).toHaveLength(1);
+    expect(operatorHtml).toMatch(/justify-end[^>]*><div[^>]*><p[^>]*><span>Operator<\/span><span[^>]*>Vybd staff<\/span><\/p>/);
   });
 
   it("hides approve, pay, cancel and accept controls from non-owner members", () => {
