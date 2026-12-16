@@ -28,6 +28,9 @@ const TOOL_ACTIVITY: Record<string, string> = {
   list_jobs: "Checking jobs",
   get_job: "Checking the job",
   get_brand_brief: "Reading the brief",
+  list_products: "Checking products",
+  upsert_product: "Saving the product",
+  remove_product: "Removing the product",
 };
 
 export function toolActivity(name: string) {

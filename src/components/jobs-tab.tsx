@@ -18,23 +18,51 @@ function humanize(key: string) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-export function SpecView({ spec }: { spec: Record<string, unknown> }) {
-  const entries = Object.entries(spec).filter(([, v]) => (Array.isArray(v) ? v.length : v !== "" && v != null));
+// Spec fields Vybd keeps for itself: not shown and not editable. The edit keeps their current values.
+const INTERNAL_SPEC_KEYS = new Set(["productIds"]);
+
+const SUPPLIER_OVERRIDE_FIELDS = new Set(["materials", "moq", "targetUnitCost"]);
+
+export function SpecView({
+  spec,
+  showSupplierOverrides = false,
+}: {
+  spec: Record<string, unknown>;
+  showSupplierOverrides?: boolean;
+}) {
+  const entries = Object.entries(spec)
+    .filter(([key, value]) => !INTERNAL_SPEC_KEYS.has(key) && (Array.isArray(value) ? value.length : value !== "" && value != null))
+    .map(([key, value]) => ({
+      key,
+      value,
+      isOverride: showSupplierOverrides && SUPPLIER_OVERRIDE_FIELDS.has(key) && typeof value === "string" && value.trim() !== "",
+    }));
+
   return (
-    <dl className="space-y-2">
-      {entries.map(([k, v]) => (
-        <div key={k}>
-          <dt className="text-[12px] text-ink-3">{humanize(k)}</dt>
-          <dd>{Array.isArray(v) ? v.join(", ") : String(v)}</dd>
-        </div>
-      ))}
-    </dl>
+    <>
+      {entries.some(({ isOverride }) => isOverride) && (
+        <p className="mb-2 text-[12px] text-ink-2">
+          Quote-wide overrides take precedence over values in individual product lines.
+        </p>
+      )}
+      <dl className="space-y-2">
+        {entries.map(({ key, value, isOverride }) => (
+          <div key={key}>
+            <dt className="text-[12px] text-ink-3">
+              {humanize(key)}{isOverride && " (quote-wide override)"}
+            </dt>
+            {/* One item per line, as the spec editor takes them: product lines are long and carry their own commas. */}
+            <dd className="whitespace-pre-line">{Array.isArray(value) ? value.join("\n") : String(value)}</dd>
+          </div>
+        ))}
+      </dl>
+    </>
   );
 }
 
 function SpecEditor({ job, onDone }: { job: JobView; onDone: () => void }) {
   const [draft, setDraft] = useState<Record<string, string>>(() =>
-    Object.fromEntries(Object.entries(job.spec).map(([k, v]) => [k, Array.isArray(v) ? v.join("\n") : String(v ?? "")])),
+    Object.fromEntries(Object.entries(job.spec).filter(([k]) => !INTERNAL_SPEC_KEYS.has(k)).map(([k, v]) => [k, Array.isArray(v) ? v.join("\n") : String(v ?? "")])),
   );
   const [pending, start] = useTransition();
   const [error, setError] = useState<string | null>(null);
