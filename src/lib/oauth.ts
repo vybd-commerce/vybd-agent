@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, eq, gt, isNull, sql } from "drizzle-orm";
-import { db, schema } from "@/db";
-import { ALL_SCOPES, formatScopes, narrowScopes, parseStoredScopes } from "@/lib/scopes";
+import { and, asc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { db, schema, type Transaction } from "@/db";
+import { ALL_SCOPES, formatScopes, narrowScopes, parseStoredScopes, type Scope } from "@/lib/scopes";
 import { appUrl } from "@/lib/stripe";
 
 // Minimal OAuth 2.1 authorization server for MCP clients: dynamic client registration,
@@ -117,6 +117,69 @@ export async function getClient(clientId: string) {
   return db.query.oauthClients.findFirst({ where: eq(schema.oauthClients.id, clientId) });
 }
 
+async function lockConnection(tx: Transaction, userId: string, clientId: string) {
+  // Serialize credential issuance and revocation for this account and client, even when no token exists yet.
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${userId}), hashtext(${clientId}))`);
+}
+
+export async function listConnectedAgents(userId: string) {
+  const tokens = schema.oauthTokens;
+  const now = new Date();
+  const rows = await db
+    .select({
+      clientId: tokens.clientId,
+      name: schema.oauthClients.name,
+      scope: tokens.scope,
+      connectedAt: tokens.connectedAt,
+      lastUsedAt: tokens.lastUsedAt,
+    })
+    .from(tokens)
+    .innerJoin(schema.oauthClients, eq(tokens.clientId, schema.oauthClients.id))
+    .where(and(
+      eq(tokens.userId, userId),
+      isNull(tokens.revokedAt),
+      or(
+        gt(tokens.expiresAt, now),
+        and(isNotNull(tokens.refreshTokenHash), gt(tokens.createdAt, new Date(now.getTime() - REFRESH_TTL_S * 1000))),
+      ),
+    ))
+    .orderBy(asc(tokens.connectedAt), asc(tokens.clientId));
+
+  const agents = new Map<string, {
+    clientId: string;
+    name: string;
+    scopes: Set<Scope>;
+    connectedAt: Date;
+    lastUsedAt: Date | null;
+  }>();
+  for (const { clientId, name, scope, connectedAt, lastUsedAt } of rows) {
+    const agent = agents.get(clientId) ?? {
+      clientId,
+      name: name?.trim() || "Unnamed agent",
+      scopes: new Set<Scope>(),
+      connectedAt,
+      lastUsedAt: null,
+    };
+    for (const permission of parseStoredScopes(scope)) agent.scopes.add(permission);
+    if (lastUsedAt && (!agent.lastUsedAt || lastUsedAt > agent.lastUsedAt)) agent.lastUsedAt = lastUsedAt;
+    agents.set(clientId, agent);
+  }
+  return Array.from(agents.values(), (agent) => ({
+    ...agent,
+    scopes: ALL_SCOPES.filter((scope) => agent.scopes.has(scope)),
+  }));
+}
+
+export async function revokeConnectedAgent(userId: string, clientId: string) {
+  await db.transaction(async (tx) => {
+    await lockConnection(tx, userId, clientId);
+    const { oauthTokens, oauthCodes } = schema;
+    await tx.delete(oauthTokens).where(and(eq(oauthTokens.userId, userId), eq(oauthTokens.clientId, clientId)));
+    // A code from earlier consent could otherwise reconnect the agent after revoke.
+    await tx.delete(oauthCodes).where(and(eq(oauthCodes.userId, userId), eq(oauthCodes.clientId, clientId)));
+  });
+}
+
 export async function createAuthCode(input: {
   clientId: string;
   userId: string;
@@ -126,20 +189,29 @@ export async function createAuthCode(input: {
   resource?: string | null;
 }) {
   const code = token("vac");
-  await db.insert(schema.oauthCodes).values({
-    code: sha256(code),
-    clientId: input.clientId,
-    userId: input.userId,
-    redirectUri: input.redirectUri,
-    codeChallenge: input.codeChallenge,
-    scope: input.scope ?? null,
-    resource: input.resource ?? null,
-    expiresAt: new Date(Date.now() + CODE_TTL_S * 1000),
+  await db.transaction(async (tx) => {
+    await lockConnection(tx, input.userId, input.clientId);
+    await tx.insert(schema.oauthCodes).values({
+      code: sha256(code),
+      clientId: input.clientId,
+      userId: input.userId,
+      redirectUri: input.redirectUri,
+      codeChallenge: input.codeChallenge,
+      scope: input.scope ?? null,
+      resource: input.resource ?? null,
+      expiresAt: new Date(Date.now() + CODE_TTL_S * 1000),
+    });
   });
   return code;
 }
 
-async function issueTokens(clientId: string, userId: string, storedScope: string | null) {
+async function issueTokens(
+  tx: Transaction,
+  clientId: string,
+  userId: string,
+  storedScope: string | null,
+  usage?: { connectedAt: Date; lastUsedAt: Date | null },
+) {
   // Normalise on every issue so tokens from before scopes existed come back with the brand scopes spelled out.
   const scopes = parseStoredScopes(storedScope);
   // Never issue an empty grant: a blank stored scope reads back as a legacy token with all brand scopes.
@@ -147,12 +219,14 @@ async function issueTokens(clientId: string, userId: string, storedScope: string
   const scope = formatScopes(scopes);
   const access = token("vat");
   const refresh = token("vrt");
-  await db.insert(schema.oauthTokens).values({
+  await tx.insert(schema.oauthTokens).values({
     accessTokenHash: sha256(access),
     refreshTokenHash: sha256(refresh),
     clientId,
     userId,
     scope,
+    connectedAt: usage?.connectedAt,
+    lastUsedAt: usage?.lastUsedAt,
     expiresAt: new Date(Date.now() + ACCESS_TTL_S * 1000),
   });
   return { access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL_S, refresh_token: refresh, scope };
@@ -179,12 +253,19 @@ export async function exchangeToken(params: URLSearchParams, basicAuth: { id: st
     const code = params.get("code");
     const verifier = params.get("code_verifier");
     if (!code || !verifier) return { error: "invalid_request" };
-    // Single use: delete as we read it.
-    const [row] = await db.delete(schema.oauthCodes).where(eq(schema.oauthCodes.code, sha256(code))).returning();
-    if (!row || row.clientId !== clientId || row.expiresAt < new Date()) return { error: "invalid_grant" };
-    if (params.get("redirect_uri") && params.get("redirect_uri") !== row.redirectUri) return { error: "invalid_grant" };
-    if (!verifyPkce(verifier, row.codeChallenge)) return { error: "invalid_grant", error_description: "PKCE check failed" };
-    return issueTokens(clientId, row.userId, row.scope);
+    const codes = schema.oauthCodes;
+    const match = and(eq(codes.code, sha256(code)), eq(codes.clientId, clientId));
+    const pending = await db.query.oauthCodes.findFirst({ where: match, columns: { userId: true } });
+    if (!pending) return { error: "invalid_grant" };
+    return db.transaction(async (tx) => {
+      await lockConnection(tx, pending.userId, clientId);
+      // Single use. Re-read under the lock in case revocation or another exchange consumed the code.
+      const [row] = await tx.delete(codes).where(match).returning();
+      if (!row || row.expiresAt <= new Date()) return { error: "invalid_grant" };
+      if (params.get("redirect_uri") && params.get("redirect_uri") !== row.redirectUri) return { error: "invalid_grant" };
+      if (!verifyPkce(verifier, row.codeChallenge)) return { error: "invalid_grant", error_description: "PKCE check failed" };
+      return issueTokens(tx, clientId, row.userId, row.scope);
+    });
   }
 
   if (grant === "refresh_token") {
@@ -195,7 +276,7 @@ export async function exchangeToken(params: URLSearchParams, basicAuth: { id: st
     const current = await db.query.oauthTokens.findFirst({
       where: and(eq(schema.oauthTokens.refreshTokenHash, sha256(refresh)), isNull(schema.oauthTokens.revokedAt)),
     });
-    if (!current || current.clientId !== clientId || current.createdAt.getTime() + REFRESH_TTL_S * 1000 < Date.now()) {
+    if (!current || current.clientId !== clientId || current.createdAt.getTime() + REFRESH_TTL_S * 1000 <= Date.now()) {
       return { error: "invalid_grant" };
     }
     // A refresh may narrow the grant (RFC 6749 §6) but never widen it. An omitted or blank scope keeps the grant.
@@ -207,14 +288,22 @@ export async function exchangeToken(params: URLSearchParams, basicAuth: { id: st
       scope = formatScopes(narrowed);
     }
     if (!parseStoredScopes(scope).length) return { error: "invalid_scope", error_description: "No known permissions were granted" };
-    // Rotate the row we checked, only if it's still live: a concurrent refresh with the same token loses here.
-    const [row] = await db
-      .update(schema.oauthTokens)
-      .set({ revokedAt: new Date(), refreshTokenHash: null })
-      .where(and(eq(schema.oauthTokens.id, current.id), isNull(schema.oauthTokens.revokedAt)))
-      .returning();
-    if (!row) return { error: "invalid_grant" };
-    return issueTokens(clientId, row.userId, scope);
+    return db.transaction(async (tx) => {
+      await lockConnection(tx, current.userId, clientId);
+      const tokens = schema.oauthTokens;
+      // Rotation and replacement commit together. Revoke or another refresh may have removed this grant.
+      const [row] = await tx
+        .update(tokens)
+        .set({ revokedAt: new Date(), refreshTokenHash: null })
+        .where(and(
+          eq(tokens.id, current.id),
+          isNull(tokens.revokedAt),
+          gt(tokens.createdAt, new Date(Date.now() - REFRESH_TTL_S * 1000)),
+        ))
+        .returning({ connectedAt: tokens.connectedAt, lastUsedAt: tokens.lastUsedAt });
+      if (!row) return { error: "invalid_grant" };
+      return issueTokens(tx, clientId, current.userId, scope, row);
+    });
   }
 
   return { error: "unsupported_grant_type" };
@@ -224,14 +313,31 @@ export async function exchangeToken(params: URLSearchParams, basicAuth: { id: st
 export async function verifyAccessToken(bearer: string | null) {
   const m = bearer?.match(/^Bearer\s+(.+)$/i);
   if (!m) return null;
-  const row = await db.query.oauthTokens.findFirst({
-    where: and(
-      eq(schema.oauthTokens.accessTokenHash, sha256(m[1].trim())),
-      isNull(schema.oauthTokens.revokedAt),
-      gt(schema.oauthTokens.expiresAt, new Date()),
-    ),
-  });
-  return row ? { userId: row.userId, clientId: row.clientId, scopes: parseStoredScopes(row.scope) } : null;
+  const tokens = schema.oauthTokens;
+  const utcNow = sql`clock_timestamp() at time zone 'UTC'`;
+  const active = and(
+    eq(tokens.accessTokenHash, sha256(m[1].trim())),
+    isNull(tokens.revokedAt),
+    gt(tokens.expiresAt, utcNow),
+  );
+  const needsUsageUpdate = sql<boolean>`(${tokens.lastUsedAt} is null or ${tokens.lastUsedAt} <= ${utcNow} - interval '1 minute')`;
+  const identity = { userId: tokens.userId, clientId: tokens.clientId, scope: tokens.scope };
+
+  const [current] = await db.select({ ...identity, needsUsageUpdate }).from(tokens).where(active);
+  if (!current) return null;
+
+  let row: Pick<typeof tokens.$inferSelect, "userId" | "clientId" | "scope"> = current;
+  if (current.needsUsageUpdate) {
+    const [updated] = await db.update(tokens)
+      .set({ lastUsedAt: utcNow })
+      .where(and(active, needsUsageUpdate))
+      .returning(identity);
+    // Another request may have recorded usage, or the token may have been revoked or expired.
+    const stillActive = updated ?? (await db.select(identity).from(tokens).where(active))[0];
+    if (!stillActive) return null;
+    row = stillActive;
+  }
+  return { userId: row.userId, clientId: row.clientId, scopes: parseStoredScopes(row.scope) };
 }
 
 /** Sweep expired OAuth rows and old rate-limit windows. Safe to run any time; the worker runs it daily. */
