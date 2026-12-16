@@ -183,6 +183,7 @@ function AgentMessage(props: {
   content: string;
   attachments: MessageAttachments;
   jobs: JobView[];
+  isOwner?: boolean;
   streaming?: boolean;
   activity?: string | null;
   interactive: boolean;
@@ -208,7 +209,7 @@ function AgentMessage(props: {
         {a.error && <p className="text-[13px] text-danger">{a.error}</p>}
         {a.briefDiff && <BriefDiffChips diff={a.briefDiff} />}
         {jobs.map((j) => (
-          <JobCard key={j.id} job={j} onView={props.onViewJob} onEditSpec={props.onEditSpec} />
+          <JobCard key={j.id} job={j} isOwner={props.isOwner} onView={props.onViewJob} onEditSpec={props.onEditSpec} />
         ))}
         {a.unlock ? <UnlockCard score={a.unlock.score} onStart={props.onStartAutopilot} /> : null}
         {a.autopilotSummary ? (
@@ -234,6 +235,7 @@ export function MessageList(props: {
   messages: Message[];
   authors?: Author[];
   viewerId?: string;
+  viewerRole?: "owner" | "member";
   /** Set while an earned Autopilot run is waiting to be started; shows Start on the unlock card. */
   onStartAutopilot?: () => void;
   pendingUser: string | null;
@@ -250,6 +252,7 @@ export function MessageList(props: {
     end.current?.scrollIntoView({ block: "end" });
   }, [props.messages.length, props.streaming?.text, props.pendingUser, props.streaming?.jobRefs.length]);
 
+  const isOwner = props.viewerRole !== "member";
   const lastAgentIdx = props.messages.findLastIndex((m) => m.role !== "user" && m.role !== "system");
   const authors = new Map(props.authors?.map((m) => [m.userId, m]));
   // Join notes don't count as a turn, so they never hide the agent's chips.
@@ -282,6 +285,7 @@ export function MessageList(props: {
             content={m.role === "operator" ? `Operator: ${m.content}` : m.content}
             attachments={m.attachments}
             jobs={props.jobs}
+            isOwner={isOwner}
             interactive={i === lastAgentIdx && lastIsAgent && !props.streaming && !props.pendingUser}
             busy={props.busy}
             onSend={props.onSend}
@@ -297,6 +301,7 @@ export function MessageList(props: {
           content={props.streaming.text}
           attachments={{ chips: props.streaming.chips, nextSteps: props.streaming.nextSteps, jobRefs: props.streaming.jobRefs }}
           jobs={props.jobs}
+          isOwner={isOwner}
           streaming
           activity={props.streaming.activity}
           interactive={false}

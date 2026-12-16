@@ -7,7 +7,7 @@ import type { JobStatus } from "@/lib/jobs/types";
 import { appUrl, devCheckoutAllowed, stripe } from "@/lib/stripe";
 import type { MessageAttachments } from "@/lib/types";
 import { type Ctx, ForbiddenError, InvalidStateError, NotFoundError } from "./context";
-import { advanceStage, getBrand, getMemberBrand, getOwnedBrand, withBrandLock, withMemberBrandLock, withOwnedBrandLock } from "./brands";
+import { advanceStage, getBrand, getMemberBrand, getOwnedBrand, isMember, memberName, withBrandLock, withMemberBrandLock, withOwnedBrandLock } from "./brands";
 import { builder } from "@/lib/builder/client";
 import { demoMode } from "@/lib/demo/script";
 import { wakeWorker } from "@/lib/worker-wake";
@@ -18,7 +18,7 @@ import { postToBrand, updateMessageAttachments } from "./conversations";
 import { emitBrandEvent, emitOpsEvent } from "./events";
 
 export type Job = typeof schema.jobs.$inferSelect;
-export type JobEvent = typeof schema.jobEvents.$inferSelect;
+export type JobEvent = typeof schema.jobEvents.$inferSelect & { authorName?: string | null };
 type Actor = JobEvent["actor"];
 
 async function loadJob(jobId: string, tx?: Transaction) {
@@ -82,14 +82,32 @@ export function jobView({ agentDraft, ...job }: Job, events: JobEvent[], opts: {
 }
 export type JobView = ReturnType<typeof jobView>;
 
+async function loadEvents(jobIds: string[]): Promise<JobEvent[]> {
+  if (jobIds.length === 0) return [];
+  const rows = await db
+    .select({
+      event: schema.jobEvents,
+      userId: schema.users.id,
+      userName: schema.users.name,
+      userEmail: schema.users.email,
+    })
+    .from(schema.jobEvents)
+    .leftJoin(schema.users, eq(schema.jobEvents.actorId, schema.users.id))
+    .where(jobIds.length === 1 ? eq(schema.jobEvents.jobId, jobIds[0]) : inArray(schema.jobEvents.jobId, jobIds))
+    .orderBy(asc(schema.jobEvents.createdAt));
+  return rows.map((r) => ({
+    ...r.event,
+    authorName:
+      r.event.actor === "user" && r.userId !== null
+        ? memberName({ name: r.userName, email: r.userEmail })
+        : null,
+  }));
+}
+
 export async function getJob(ctx: Ctx, jobId: string) {
   const job = await loadJob(jobId);
   await getBrand(ctx, job.brandId);
-  const events = await db
-    .select()
-    .from(schema.jobEvents)
-    .where(eq(schema.jobEvents.jobId, jobId))
-    .orderBy(asc(schema.jobEvents.createdAt));
+  const events = await loadEvents([jobId]);
   await getBrand(ctx, job.brandId);
   return jobView(job, events, { withDraft: ctx.role === "operator" });
 }
@@ -101,11 +119,7 @@ export async function listJobs(ctx: Ctx, brandId: string) {
     .from(schema.jobs)
     .where(eq(schema.jobs.brandId, brandId))
     .orderBy(desc(schema.jobs.createdAt));
-  const events = jobs.length
-    ? await db.select().from(schema.jobEvents)
-        .where(inArray(schema.jobEvents.jobId, jobs.map((j) => j.id)))
-        .orderBy(asc(schema.jobEvents.createdAt))
-    : [];
+  const events = await loadEvents(jobs.map((j) => j.id));
   await getBrand(ctx, brandId);
   return jobs.map((j) => jobView(j, events.filter((e) => e.jobId === j.id)));
 }
@@ -147,7 +161,13 @@ export async function updateJobSpec(ctx: Ctx, jobId: string, specInput: Record<s
     const def = jobType(current.type);
     const spec = def.specSchema.parse({ ...current.spec, ...specInput }) as Record<string, unknown>;
     const { priceCents, etaDays } = def.quote(spec);
-    await transition(jobId, "quoted", "user", { actorId: ctx.userId, set: { spec, priceCents, etaDays }, note: "Spec edited" }, tx);
+    await transition(
+      jobId,
+      "quoted",
+      "user",
+      { actorId: ctx.userId, set: { spec, priceCents, etaDays, stripeCheckoutSession: null }, note: "Spec edited" },
+      tx,
+    );
   });
   return getJob(ctx, jobId);
 }
@@ -173,6 +193,7 @@ export async function approveJob(ctx: Ctx, jobId: string): Promise<{ job: JobVie
   const def = jobType(job.type);
   const back = `${appUrl()}/brands/${brand.id}?job=${job.id}`;
   let checkoutUrl: string;
+  let sessionId: string | undefined;
   if (devCheckoutAllowed()) {
     checkoutUrl = `${appUrl()}/dev/checkout/${job.id}`;
   } else {
@@ -194,13 +215,18 @@ export async function approveJob(ctx: Ctx, jobId: string): Promise<{ job: JobVie
       cancel_url: back,
     });
     checkoutUrl = session.url!;
-    await db.update(schema.jobs).set({ stripeCheckoutSession: session.id }).where(eq(schema.jobs.id, jobId));
+    sessionId = session.id;
   }
-  await addEvent(jobId, "progress", { note: "Checkout opened", checkout: true }, "user", ctx.userId);
-  const current = await getJob(ctx, jobId);
-  // The owner may have changed while the checkout was being prepared.
-  await getOwnedBrand(ctx, brand.id);
-  return { job: current, checkoutUrl };
+  await withOwnedBrandLock(ctx, brand.id, async (tx) => {
+    const current = await loadJob(jobId, tx);
+    if (current.status !== "quoted") throw new InvalidStateError(`Job is ${current.status}; only quoted jobs can be approved`);
+    if (current.priceCents !== job.priceCents) throw new InvalidStateError("Quote changed while opening checkout; retry");
+    if (sessionId) {
+      await tx.update(schema.jobs).set({ stripeCheckoutSession: sessionId }).where(eq(schema.jobs.id, jobId));
+    }
+    await addEvent(jobId, "progress", { note: "Checkout opened", checkout: true }, "user", ctx.userId, tx);
+  });
+  return { job: await getJob(ctx, jobId), checkoutUrl };
 }
 
 /** Called by the Stripe webhook (or the dev checkout) once payment succeeds. Idempotent. */
@@ -251,15 +277,15 @@ export async function acceptJob(ctx: Ctx, jobId: string) {
   return getJob(ctx, jobId);
 }
 
-/** Message inside the job thread. Founders and operators both post here. */
+/** Message inside the job thread. Brand members and operators both post here. */
 export async function postJobMessage(ctx: Ctx, jobId: string, text: string) {
   const job = await loadJob(jobId);
   await withBrandLock(job.brandId, async (tx, brand) => {
-    const isOwner = brand.ownerId === ctx.userId;
-    if (!isOwner && ctx.role !== "operator") throw new ForbiddenError("Not allowed");
+    const isTeam = brand.ownerId === ctx.userId || (await isMember(brand.id, ctx.userId, tx));
+    if (!isTeam && ctx.role !== "operator") throw new ForbiddenError("Not allowed");
     const body = text.trim().slice(0, 4000);
     if (!body) throw new InvalidStateError("Empty message");
-    await addEvent(jobId, "message", { text: body }, isOwner ? "user" : "operator", ctx.userId, tx);
+    await addEvent(jobId, "message", { text: body }, isTeam ? "user" : "operator", ctx.userId, tx);
     await notify(await loadJob(jobId, tx), tx);
   });
   return getJob(ctx, jobId);

@@ -71,7 +71,7 @@ export default async function OpsJobPage({ params }: PageProps<"/ops/jobs/[id]">
               {job.events.map((e) => (
                 <li key={e.id}>
                   <span className="text-ink-3">{new Date(e.createdAt).toISOString().slice(5, 16).replace("T", " ")}</span>{" "}
-                  {e.actor} · {e.kind === "status" ? `${e.payload.from ?? "new"} → ${e.payload.to}` : String(e.payload.note ?? e.payload.text ?? e.kind)}
+                  {e.authorName ?? (e.actor === "user" && e.actorId ? "Former member" : e.actor)} · {e.kind === "status" ? `${e.payload.from ?? "new"} → ${e.payload.to}` : String(e.payload.note ?? e.payload.text ?? e.kind)}
                 </li>
               ))}
             </ol>
