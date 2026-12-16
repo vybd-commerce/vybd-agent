@@ -52,7 +52,7 @@ export default async function OpsJobPage({ params }: PageProps<"/ops/jobs/[id]">
           </section>
           <section>
             <p className="mb-2 text-[12px] text-ink-3">Spec</p>
-            <SpecView spec={job.spec} />
+            <SpecView spec={job.spec} showSupplierOverrides={job.type === "find_suppliers"} />
           </section>
           <section>
             <p className="mb-2 text-[12px] text-ink-3">Brand brief v{brief.version}</p>
