@@ -1,7 +1,7 @@
 import { and, desc, eq, isNull } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { type BriefFields, isFilled } from "@/lib/brief";
-import { builder, builderEnabled } from "@/lib/builder/client";
+import { builder, builderEnabled, type BuilderClaim } from "@/lib/builder/client";
 import { InvalidStateError, NotFoundError, type Ctx } from "./context";
 import { getMemberBrand } from "./brands";
 import { emitBrandEvent } from "./events";
@@ -95,6 +95,22 @@ export async function pullBrief(brandId: string): Promise<{ stale: boolean }> {
   } catch (err) {
     console.error(`[builder] could not sync brief for ${brandId}`, err);
     return { stale: true };
+  }
+}
+
+/**
+ * What the builder's claims store knows about the brand, for research jobs. Best effort: without the
+ * builder the research runs on the job's spec and web search alone.
+ * Unchecked: takes a bare brandId without Ctx; callers must verify brand access first.
+ */
+export async function loadBrandClaimsUnchecked(brandId: string): Promise<BuilderClaim[]> {
+  if (!builderEnabled()) return [];
+  try {
+    const link = await ensureBuilderBrand(brandId);
+    return await builder().getClaims(link.actAs, link.builderBrandId);
+  } catch (err) {
+    console.error(`[builder] could not load claims for ${brandId}`, err);
+    return [];
   }
 }
 

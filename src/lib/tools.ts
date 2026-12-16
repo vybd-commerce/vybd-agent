@@ -6,10 +6,12 @@ import { createBrand, listBrands } from "@/lib/services/brands";
 import { getBrandBrief, updateBrandBrief, type BriefSource } from "@/lib/services/brief";
 import type { Ctx } from "@/lib/services/context";
 import type { ResearchTaskContext } from "@/lib/jobs/types";
-import { createSharePage, getBrandFeedbackForResearchUnchecked, getFeedback } from "@/lib/services/feedback";
+import { createSharePage, getFeedback } from "@/lib/services/feedback";
 import { getOrCreateInvite } from "@/lib/services/invites";
 import { approveJob, getJob, listJobs, quoteJob, submitHostResult, type JobView } from "@/lib/services/jobs";
 import { addLaneTask, claimLane, listLanes, releaseLane, setLaneTaskDone } from "@/lib/services/lanes";
+import { listProducts, removeProduct, upsertProduct } from "@/lib/services/products";
+import { MAX_PRODUCTS, productFieldsSchema } from "@/lib/products";
 import { type Scope, SCOPES } from "@/lib/scopes";
 
 /**
@@ -60,8 +62,8 @@ const canRunHostJobs = ({ surface, scopes }: Pick<ToolContext, "surface" | "scop
   surface === "mcp" && Boolean(scopes?.includes("brand:write"));
 
 async function taskContextFor(job: JobView, tc: Pick<ToolContext, "surface" | "scopes">): Promise<ResearchTaskContext | undefined> {
-  if (!canRunHostJobs(tc) || !job.awaitingHost || !jobType(job.type).researchTask) return undefined;
-  return { feedback: await getBrandFeedbackForResearchUnchecked(job.brandId) };
+  if (!canRunHostJobs(tc) || !job.awaitingHost) return undefined;
+  return jobType(job.type).loadTaskContext?.(job.brandId);
 }
 
 /** Strip internals the model doesn't need (events can be long). Hands over a research task only to a caller that can submit it. */
@@ -158,7 +160,7 @@ export const TOOLS = [
     name: "quote_job",
     scope: "brand:write",
     writes: true,
-    description: `Quote a unit of work for the brand. Creates a quoted job with price, ETA and who fulfils it; nothing is charged until the founder approves. Types: market_snapshot (${jobType("market_snapshot").deliverable}), customer_research (${jobType("customer_research").deliverable}), find_suppliers (${jobType("find_suppliers").deliverable}), brand_research (${jobType("brand_research").deliverable}). Fill the spec from the brief; anything omitted is drafted from the brief.`,
+    description: `Quote a unit of work for the brand. Creates a quoted job with price, ETA and who fulfils it; nothing is charged until the founder approves. Types: market_snapshot (${jobType("market_snapshot").deliverable}), customer_research (${jobType("customer_research").deliverable}), positioning (${jobType("positioning").deliverable}), find_suppliers (${jobType("find_suppliers").deliverable}), brand_research (${jobType("brand_research").deliverable}). Fill the spec from the brief; anything omitted is drafted from the brief.`,
     input: z.object({
       brandId,
       type: jobTypeEnum,
@@ -166,7 +168,7 @@ export const TOOLS = [
         .record(z.string(), z.unknown())
         .optional()
         .describe(
-          "market_snapshot: {market, notes}. customer_research: {market, notes}. find_suppliers: {products[], materials, moq, targetUnitCost, regions[], mustHaves[], notes}. brand_research: {}.",
+          "market_snapshot: {market, notes}. customer_research: {market, notes}. positioning: {market, notes}. find_suppliers: {products[], materials, moq, targetUnitCost, regions[], mustHaves[], notes}; omit products to source every product from list_products, or pass the names of some of them (names only, not the lines from brand_state) and their saved details are filled in. materials, moq and targetUnitCost apply to every product and replace that saved target in each product line; leave them empty to use the saved ones. brand_research: {}.",
         ),
     }),
     brandScoped: true,
@@ -311,6 +313,42 @@ export const TOOLS = [
     headline: (task) => `Marked “${oneLine(task.title)}” ${task.done ? "complete" : "incomplete"}.`,
   }),
   tool({
+    name: "list_products",
+    scope: "brand:read",
+    description:
+      "List the products the brand plans to sell: materials, size, target unit cost, MOQ, retail price and reference links. Call this to get product IDs before changing one.",
+    input: z.object({ brandId }),
+    brandScoped: true,
+    handler: async ({ brandId }, { ctx }) => listProducts(ctx, brandId),
+    headline: (products) =>
+      products.length
+        ? `${products.length} ${products.length === 1 ? "product" : "products"}: ${products.map((p) => p.name).join(", ")}.`
+        : "No products yet.",
+  }),
+  tool({
+    name: "upsert_product",
+    scope: "brand:write",
+    writes: true,
+    description: `Save a product as soon as the founder describes one. With productId, changes that product. Without it, name picks the product (case-insensitive): an existing one is updated, otherwise a new one is created. Only include fields that changed; "" clears text, null clears a number. Money is in USD. A brand can have up to ${MAX_PRODUCTS} products. find_suppliers quotes use these.`,
+    input: productFieldsSchema.partial().extend({
+      brandId,
+      productId: z.string().uuid().optional().describe("The product's id from list_products. Omit to match or create by name."),
+    }),
+    brandScoped: true,
+    handler: async ({ brandId, ...input }, { ctx }) => upsertProduct(ctx, brandId, input),
+    headline: (p) => `${p.created ? "Added" : p.changed ? "Saved" : "No changes to"} ${p.name}.`,
+  }),
+  tool({
+    name: "remove_product",
+    scope: "brand:write",
+    writes: true,
+    description: "Delete a product from the brand. Only on the founder's clear instruction; it can't be undone.",
+    input: z.object({ brandId, productId: z.string().uuid().describe("The product's id from list_products.") }),
+    brandScoped: true,
+    handler: async ({ brandId, productId }, { ctx }) => removeProduct(ctx, brandId, productId),
+    headline: (p) => `Removed ${oneLine(p.name)}.`,
+  }),
+  tool({
     name: "get_feedback",
     scope: "brand:read",
     description: "Aggregated responses from the brand's share page: would-buy counts, price answers and comments.",
@@ -351,7 +389,7 @@ export async function runTool(name: string, rawInput: unknown, tc: ToolContext) 
   if (!toolAllowed(def, effectiveScopes(tc.surface, tc.scopes))) {
     return {
       ok: false as const,
-      error: `${name} needs the ${def.scope} permission (“${SCOPES[def.scope]}”), which the founder didn't allow for this connection. They can do this in the Vybd web app, or disconnect and reconnect Vybd and leave that permission ticked on the consent screen.`,
+      error: `${name} needs the ${def.scope} permission (“${SCOPES[def.scope]}”), which the founder didn't allow for this connection. The founder can do this in the Vybd web app, or revoke this agent in Settings → Connected agents and reconnect it with that permission selected on the consent screen.`,
     };
   }
   const parsed = def.input.safeParse(rawInput);

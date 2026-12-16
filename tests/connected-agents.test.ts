@@ -97,6 +97,29 @@ it("lists each client once, combines live scopes and keeps the last MCP use acro
   expect(await initialize(writeGrant.access_token)).toHaveProperty("status", 401);
 });
 
+it("records first use, skips updates within a minute, and refreshes older usage timestamps", async () => {
+  const { userId } = await newUser();
+  const clientId = await newClient();
+  const { access_token: accessToken } = await connect(userId, clientId);
+  const bearer = `Bearer ${accessToken}`;
+  const tokens = schema.oauthTokens;
+  const byToken = eq(tokens.accessTokenHash, sha256(accessToken));
+
+  expect(await verifyAccessToken(bearer)).toMatchObject({ userId, clientId });
+  const [first] = await listConnectedAgents(userId);
+  expect(first.lastUsedAt).toBeInstanceOf(Date);
+
+  const recent = new Date(Date.now() - 10_000);
+  await db.update(tokens).set({ lastUsedAt: recent }).where(byToken);
+  expect(await verifyAccessToken(bearer)).toMatchObject({ userId, clientId });
+  expect((await listConnectedAgents(userId))[0].lastUsedAt).toEqual(recent);
+
+  const older = new Date(Date.now() - 120_000);
+  await db.update(tokens).set({ lastUsedAt: older }).where(byToken);
+  expect(await verifyAccessToken(bearer)).toMatchObject({ userId, clientId });
+  expect((await listConnectedAgents(userId))[0].lastUsedAt!.getTime()).toBeGreaterThan(recent.getTime());
+});
+
 it("includes refreshable connections and skips unusable grants and clients with consent only", async () => {
   const { userId } = await newUser();
   const clientId = await newClient(" ");

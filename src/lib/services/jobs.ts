@@ -3,7 +3,8 @@ import { z } from "zod";
 import { db, schema, type Transaction } from "@/db";
 import { briefFieldsSchema } from "@/lib/brief";
 import { canTransition, reachedStepIndex, jobType } from "@/lib/jobs/registry";
-import type { JobStatus } from "@/lib/jobs/types";
+import type { JobStatus, JobTypeDef } from "@/lib/jobs/types";
+import type { ProductView } from "@/lib/products";
 import { appUrl, devCheckoutAllowed, stripe } from "@/lib/stripe";
 import type { MessageAttachments } from "@/lib/types";
 import { type Ctx, ForbiddenError, InvalidStateError, NotFoundError } from "./context";
@@ -14,6 +15,7 @@ import { wakeWorker } from "@/lib/worker-wake";
 import { hostResearch } from "@/lib/anthropic";
 import { ensureBuilderBrand, pullBrief } from "./builder-sync";
 import { latestBrief, updateBrandBrief } from "./brief";
+import { listProductsForBrand } from "./products";
 import { postToBrand, updateMessageAttachments } from "./conversations";
 import { emitBrandEvent, emitOpsEvent } from "./events";
 
@@ -120,8 +122,9 @@ export async function quoteJob(ctx: Ctx, brandId: string, type: string, specInpu
   await def.precheck?.(brandId);
   const job = await withMemberBrandLock(ctx, brandId, async (tx, brand) => {
     const brief = await latestBrief(brand.id, tx);
-    const drafted = def.draftSpec(brief.fields) as Record<string, unknown>;
-    const spec = def.specSchema.parse({ ...drafted, ...stripEmpty(specInput) }) as Record<string, unknown>;
+    const products = await productsFor(def, brand.id, tx);
+    const drafted = def.draftSpec(brief.fields, products) as Record<string, unknown>;
+    const spec = finalSpec(def, { ...drafted, ...stripEmpty(specInput) }, products);
     const { priceCents, etaDays } = def.quote(spec);
     const [quoted] = await tx.insert(schema.jobs)
       .values({ brandId: brand.id, type, spec, status: "quoted", priceCents, etaDays, fulfiller: def.fulfiller })
@@ -133,6 +136,20 @@ export async function quoteJob(ctx: Ctx, brandId: string, type: string, specInpu
   return getJob(ctx, job.id);
 }
 
+/** Only job types that use saved products pay for loading them. Read under the caller's lock, like the brief. */
+function productsFor(def: JobTypeDef, brandId: string, tx: Transaction) {
+  return def.withProducts ? listProductsForBrand(brandId, tx) : Promise.resolve([]);
+}
+
+/**
+ * Validate a spec and apply the job type's product step. Quotes and spec edits both come through here, so product
+ * lines always match the spec they sit in. The result is validated again: the step can drop blank product lines.
+ */
+function finalSpec(def: JobTypeDef, input: Record<string, unknown>, products: ProductView[], previous?: Record<string, unknown>) {
+  const spec = def.specSchema.parse(input);
+  return def.specSchema.parse(def.withProducts ? def.withProducts(spec, products, previous) : spec) as Record<string, unknown>;
+}
+
 function stripEmpty(input: Record<string, unknown>) {
   return Object.fromEntries(
     Object.entries(input).filter(([, v]) => v !== undefined && v !== null && v !== "" && !(Array.isArray(v) && v.length === 0)),
@@ -141,11 +158,12 @@ function stripEmpty(input: Record<string, unknown>) {
 
 export async function updateJobSpec(ctx: Ctx, jobId: string, specInput: Record<string, unknown>) {
   const job = await loadJob(jobId);
-  await withMemberBrandLock(ctx, job.brandId, async (tx) => {
+  await withMemberBrandLock(ctx, job.brandId, async (tx, brand) => {
     const current = await loadJob(jobId, tx);
     if (current.status !== "quoted" && current.status !== "draft") throw new InvalidStateError("Spec can only change before approval");
     const def = jobType(current.type);
-    const spec = def.specSchema.parse({ ...current.spec, ...specInput }) as Record<string, unknown>;
+    // Re-derive product lines too: a swapped product or a changed MOQ must not leave stale saved details behind.
+    const spec = finalSpec(def, { ...current.spec, ...specInput }, await productsFor(def, brand.id, tx), current.spec);
     const { priceCents, etaDays } = def.quote(spec);
     await transition(jobId, "quoted", "user", { actorId: ctx.userId, set: { spec, priceCents, etaDays }, note: "Spec edited" }, tx);
   });

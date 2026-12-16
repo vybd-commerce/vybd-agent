@@ -314,16 +314,30 @@ export async function verifyAccessToken(bearer: string | null) {
   const m = bearer?.match(/^Bearer\s+(.+)$/i);
   if (!m) return null;
   const tokens = schema.oauthTokens;
-  const [row] = await db
-    .update(tokens)
-    .set({ lastUsedAt: sql`greatest(${tokens.lastUsedAt}, clock_timestamp() at time zone 'UTC')` })
-    .where(and(
-      eq(tokens.accessTokenHash, sha256(m[1].trim())),
-      isNull(tokens.revokedAt),
-      gt(tokens.expiresAt, sql`clock_timestamp() at time zone 'UTC'`),
-    ))
-    .returning({ userId: tokens.userId, clientId: tokens.clientId, scope: tokens.scope });
-  return row ? { userId: row.userId, clientId: row.clientId, scopes: parseStoredScopes(row.scope) } : null;
+  const utcNow = sql`clock_timestamp() at time zone 'UTC'`;
+  const active = and(
+    eq(tokens.accessTokenHash, sha256(m[1].trim())),
+    isNull(tokens.revokedAt),
+    gt(tokens.expiresAt, utcNow),
+  );
+  const needsUsageUpdate = sql<boolean>`(${tokens.lastUsedAt} is null or ${tokens.lastUsedAt} <= ${utcNow} - interval '1 minute')`;
+  const identity = { userId: tokens.userId, clientId: tokens.clientId, scope: tokens.scope };
+
+  const [current] = await db.select({ ...identity, needsUsageUpdate }).from(tokens).where(active);
+  if (!current) return null;
+
+  let row: Pick<typeof tokens.$inferSelect, "userId" | "clientId" | "scope"> = current;
+  if (current.needsUsageUpdate) {
+    const [updated] = await db.update(tokens)
+      .set({ lastUsedAt: utcNow })
+      .where(and(active, needsUsageUpdate))
+      .returning(identity);
+    // Another request may have recorded usage, or the token may have been revoked or expired.
+    const stillActive = updated ?? (await db.select(identity).from(tokens).where(active))[0];
+    if (!stillActive) return null;
+    row = stillActive;
+  }
+  return { userId: row.userId, clientId: row.clientId, scopes: parseStoredScopes(row.scope) };
 }
 
 /** Sweep expired OAuth rows and old rate-limit windows. Safe to run any time; the worker runs it daily. */
