@@ -47,13 +47,26 @@ export type BuilderRunStatus = "requested" | "approved" | "queued" | "running" |
 export type BuilderRun = { id: string; status: BuilderRunStatus; completedSteps: string[]; error: string | null };
 export type BuilderProposal = { id: string; field: BriefFieldKey; value: string | string[]; rationale: string };
 
+/** One accepted fact, decision or hypothesis in the builder's claims store. */
+export type BuilderClaim = { section: string; text: string; kind: string; confidence: number };
+
+export type BuilderOwnershipTransfer = {
+  transferId: string;
+  previousTransferId: string | null;
+  expectedOwnerId: string;
+  newOwnerId: string;
+};
+
 export interface BuilderApi {
+  transferOwnership(brandId: string, input: BuilderOwnershipTransfer): Promise<void>;
   /** (new) POST /v1/service/users — upsert by email. */
   upsertUser(input: { email: string; name: string | null }): Promise<{ id: string }>;
   /** POST /v1/brands */
   createBrand(actAs: string, name: string): Promise<{ id: string }>;
   /** (new) GET /v1/brands/{id}/brief?format=fields */
   getBrief(actAs: string, brandId: string): Promise<{ version: number; fields: BriefFields }>;
+  /** GET /v1/brands/{id}/brief: the accepted claims behind each section. */
+  getClaims(actAs: string, brandId: string): Promise<BuilderClaim[]>;
   /** (new) PUT /v1/brands/{id}/brief/fields. Empty value clears a section. */
   putBrief(actAs: string, brandId: string, fields: BriefFields, source: string): Promise<{ version: number }>;
   /** GET /v1/brands/{id}/score */
@@ -92,6 +105,10 @@ export function builderEnabled() {
   return fakeMode() || Boolean(process.env.BUILDER_API_URL);
 }
 
+export function builderTransferEnabled() {
+  return fakeMode() || Boolean(process.env.BUILDER_API_URL && process.env.BUILDER_OWNERSHIP_TRANSFER === "1");
+}
+
 // On globalThis so every route bundle in the dev server shares one fake.
 const g = globalThis as { __vybdFakeBuilder?: FakeBuilder };
 
@@ -110,7 +127,7 @@ export function resetFakeBuilder() {
 
 type Envelope<T> = { ok: boolean; data: T; errors?: { code: string; message: string }[] };
 
-async function call<T>(method: string, path: string, opts: { actAs?: string; body?: unknown } = {}): Promise<T> {
+async function call<T>(method: string, path: string, opts: { actAs?: string; body?: unknown; preserveErrorCode?: boolean } = {}): Promise<T> {
   const base = process.env.BUILDER_API_URL!.replace(/\/$/, "");
   let res: Response;
   try {
@@ -131,8 +148,10 @@ async function call<T>(method: string, path: string, opts: { actAs?: string; bod
   if (res.ok && env?.ok) return env.data;
   const e = env?.errors?.[0];
   const message = e?.message ?? `Brand Builder ${method} ${path} failed (${res.status})`;
-  if (res.status === 404) throw new NotFoundError(message);
-  if (res.status === 409) throw new InvalidStateError(message);
+  if (!opts.preserveErrorCode) {
+    if (res.status === 404) throw new NotFoundError(message);
+    if (res.status === 409) throw new InvalidStateError(message);
+  }
   throw new BuilderError(message, res.status, e?.code ?? "unknown");
 }
 
@@ -145,6 +164,20 @@ const toRun = (r: RunOut): BuilderRun => ({
 });
 
 const httpBuilder: BuilderApi = {
+  async transferOwnership(brandId, input) {
+    const result = await call<{ owner_id: string }>("PUT", `/v1/service/brands/${brandId}/owner`, {
+      preserveErrorCode: true,
+      body: {
+        transfer_id: input.transferId,
+        previous_transfer_id: input.previousTransferId,
+        expected_owner_id: input.expectedOwnerId,
+        new_owner_id: input.newOwnerId,
+      },
+    });
+    if (result.owner_id !== input.newOwnerId) {
+      throw new BuilderError("Brand Builder returned an unexpected owner", 502, "unexpected_owner");
+    }
+  },
   async upsertUser({ email, name }) {
     const d = await call<{ user: { id: string } }>("POST", "/v1/service/users", { body: { email, display_name: name } });
     return { id: String(d.user.id) };
@@ -156,6 +189,10 @@ const httpBuilder: BuilderApi = {
   async getBrief(actAs, brandId) {
     const d = await call<{ version: number; fields: Record<string, unknown> }>("GET", `/v1/brands/${brandId}/brief?format=fields`, { actAs });
     return { version: d.version, fields: fromSections(d.fields) };
+  },
+  async getClaims(actAs, brandId) {
+    const d = await call<{ sections?: { key: string; claims?: Omit<BuilderClaim, "section">[] | null }[] | null }>("GET", `/v1/brands/${brandId}/brief`, { actAs });
+    return (d.sections ?? []).flatMap((s) => (s.claims ?? []).map(({ text, kind, confidence }) => ({ section: s.key, text, kind, confidence })));
   },
   async putBrief(actAs, brandId, fields, source) {
     return call<{ version: number }>("PUT", `/v1/brands/${brandId}/brief/fields`, {
@@ -197,7 +234,7 @@ export const RUN_STEPS = ["understand", "market_scan", "customer_insight", "oppo
 
 export class FakeBuilder implements BuilderApi {
   users = new Map<string, string>(); // email -> id
-  brands = new Map<string, { owner: string; name: string; version: number; fields: BriefFields }>();
+  brands = new Map<string, { owner: string; ownerTransferId?: string; name: string; version: number; fields: BriefFields }>();
   runs = new Map<string, { brandId: string; polls: number }>();
   proposals = new Map<string, BuilderProposal & { brandId: string; runId: string; status: string }>();
   private seq = 0;
@@ -238,9 +275,30 @@ export class FakeBuilder implements BuilderApi {
     this.save();
     return { id };
   }
+  async transferOwnership(brandId: string, input: BuilderOwnershipTransfer) {
+    const brand = this.brands.get(brandId);
+    if (!brand) throw new BuilderError("Brand not found", 404, "not_found");
+    if (brand.ownerTransferId === input.transferId && brand.owner === input.newOwnerId) return;
+    if (brand.owner !== input.expectedOwnerId || (brand.ownerTransferId ?? null) !== input.previousTransferId) {
+      throw new BuilderError("Brand owner changed", 409, "owner_changed");
+    }
+    if (![...this.users.values()].includes(input.newOwnerId)) throw new BuilderError("New owner not found", 404, "not_found");
+    brand.owner = input.newOwnerId;
+    brand.ownerTransferId = input.transferId;
+    this.save();
+  }
   async getBrief(actAs: string, brandId: string) {
     const b = this.brand(actAs, brandId);
     return { version: b.version, fields: { ...b.fields } };
+  }
+  async getClaims(actAs: string, brandId: string) {
+    const sections = toSections(this.brand(actAs, brandId).fields);
+    return Object.entries(sections).flatMap(([section, v]) =>
+      [v]
+        .flat()
+        .filter((text) => text.trim())
+        .map((text) => ({ section, text, kind: "fact", confidence: 0.9 })),
+    );
   }
   async putBrief(actAs: string, brandId: string, fields: BriefFields) {
     const b = this.brand(actAs, brandId);

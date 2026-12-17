@@ -3,13 +3,15 @@ import { z } from "zod";
 import { anthropic, describeAnthropicError, FALLBACK_PARAMS, MODEL } from "@/lib/anthropic";
 import { type BriefDiff, formatValue, BRIEF_FIELDS } from "@/lib/brief";
 import { chatProvider, describeOpenRouterError, type ORMessage, type ORTool, streamCompletion } from "@/lib/openrouter";
-import { listMembers, memberName, type Member } from "@/lib/services/brands";
+import { getMemberBrand, listMembers, memberName, requireBrandMembership, withBrandLock, type Member } from "@/lib/services/brands";
 import { getBrandBrief } from "@/lib/services/brief";
 import type { Ctx } from "@/lib/services/context";
-import { appendMessage, listMessages, type Message } from "@/lib/services/conversations";
+import { appendMessage, listFormerMessageAuthors, listMessages, type Message } from "@/lib/services/conversations";
 import { getFeedback } from "@/lib/services/feedback";
 import { listJobs, type JobView } from "@/lib/services/jobs";
 import { listLanes, STALLED_DAYS } from "@/lib/services/lanes";
+import { listProducts } from "@/lib/services/products";
+import { describeProduct } from "@/lib/products";
 import { scoreFrom } from "@/lib/services/score";
 import { GATE_RESPONSES, GATE_YES, UNLOCK_SCORE } from "@/lib/score";
 import { jsonSchemaFor, runTool, TOOLS, toolsFor } from "@/lib/tools";
@@ -96,17 +98,21 @@ export function mentionsGap(reply: string, gap: Pick<Gap, "lane" | "task">) {
   });
 }
 
+/** Longest product line in <brand_state>. */
+export const PRODUCT_LINE_MAX = 300;
+
 /**
  * The <brand_state> block for one turn. `raised` holds the ids of gaps already flagged in this conversation
  * (from earlier replies' attachments), so "flag each gap once" is enforced here, not left to the model.
  * Returns the block and the gaps this turn asks the agent to flag.
  */
 async function brandState(ctx: Ctx, brandId: string, members: Member[], raised: Set<string>) {
-  const [brief, jobs, feedback, lanes] = await Promise.all([
+  const [brief, jobs, feedback, lanes, products] = await Promise.all([
     getBrandBrief(ctx, brandId),
     listJobs(ctx, brandId),
     getFeedback(ctx, brandId),
     listLanes(ctx, brandId),
+    listProducts(ctx, brandId),
   ]);
   const me = members.find((m) => m.userId === ctx.userId);
   const team =
@@ -127,6 +133,11 @@ async function brandState(ctx: Ctx, brandId: string, members: Member[], raised: 
         .map((q) => `${q.title} ${q.detail}`)
         .join("; ")}.`;
   const fields = BRIEF_FIELDS.map((k) => `${k}: ${formatValue(brief.fields[k]) || "(empty)"}`).join("\n");
+  // Long descriptions and links would bloat every turn; list_products has the full record.
+  const clip = (line: string) => (line.length > PRODUCT_LINE_MAX ? `${line.slice(0, PRODUCT_LINE_MAX)}… (more in list_products)` : line);
+  const productLines = products.length
+    ? products.map((p) => `- ${clip(describeProduct(p))} [${p.id}]`).join("\n")
+    : "(none saved yet)";
   const jobLines = jobs.length
     ? jobs.map((j) => `- ${j.title} [${j.id}] ${j.status}${j.priceCents ? ` $${j.priceCents / 100}` : ""}`).join("\n")
     : "(none)";
@@ -173,6 +184,9 @@ async function brandState(ctx: Ctx, brandId: string, members: Member[], raised: 
 Brand: ${brief.name} (stage: ${brief.stage}, brief v${brief.version}, usable: ${brief.usable ? "yes" : "no"})
 ${fields}
 
+Products:
+${productLines}
+
 Jobs:
 ${jobLines}
 
@@ -193,13 +207,12 @@ ${scoreLine}
  * Rebuild model history from stored messages. Job and operator notes become assistant text.
  * On shared brands, user turns are prefixed with the author's name so the agent can tell people apart.
  */
-function toHistory(rows: Message[], members: Member[]): Anthropic.Beta.BetaMessageParam[] {
+function toHistory(rows: Message[], names: Map<string, string>): Anthropic.Beta.BetaMessageParam[] {
   const out: Anthropic.Beta.BetaMessageParam[] = [];
-  const names = members.length > 1 ? new Map(members.map((m) => [m.userId, memberName(m)])) : null;
   for (const m of rows.slice(-40)) {
     if (!m.content.trim()) continue;
     const role = m.role === "user" ? "user" : "assistant";
-    const author = names && m.role === "user" && m.authorId ? names.get(m.authorId) : undefined;
+    const author = m.role === "user" && m.authorId ? names.get(m.authorId) : undefined;
     const text =
       m.role === "operator"
         ? `(Message from a Vybd operator) ${m.content}`
@@ -234,11 +247,19 @@ export async function runChatTurn(opts: {
   const { ctx, brandId, conversationId, emit } = opts;
   const members = await listMembers(brandId);
   const rows = await listMessages(ctx, conversationId);
-  const history = toHistory(rows, members);
-  // Every reply in the conversation, not just the history window the model sees.
+  const recentRows = rows.slice(-40);
+  const formerAuthors = await listFormerMessageAuthors(recentRows, members);
+  const names = new Map(members.map((m) => [m.userId, memberName(m)]));
+  for (const author of formerAuthors) names.set(author.userId, author.name);
+  const history = toHistory(rows, names.size > 1 ? names : new Map());
+  // Include every reply when tracking previously raised lane and task gaps.
   const raised = new Set(rows.flatMap((m) => m.attachments.gapsRaised ?? []));
   const state = await brandState(ctx, brandId, members, raised);
-  const userMessage = await appendMessage(conversationId, { role: "user", content: opts.text, authorId: ctx.userId });
+  opts.signal?.throwIfAborted();
+  const userMessage = await withBrandLock(brandId, async (tx, brand) => {
+    await requireBrandMembership(ctx, brand, tx);
+    return appendMessage(conversationId, { role: "user", content: opts.text, authorId: ctx.userId }, tx);
+  });
   emit({ type: "user_message", message: userMessage });
 
   const messages: Anthropic.Beta.BetaMessageParam[] = [
@@ -278,6 +299,7 @@ export async function runChatTurn(opts: {
       if (res.toolCalls.length === 0) break;
       or.push({ role: "assistant", content: res.content || null, tool_calls: res.toolCalls });
       for (const call of res.toolCalls) {
+        opts.signal?.throwIfAborted();
         let input: unknown;
         try {
           input = JSON.parse(call.function.arguments || "{}");
@@ -302,6 +324,7 @@ export async function runChatTurn(opts: {
       text: opts.text,
       say: async (line) => {
         for (const word of line.match(/\S+\s*/g) ?? []) {
+          opts.signal?.throwIfAborted();
           text += word;
           emit({ type: "text", delta: word });
           await new Promise((r) => setTimeout(r, 30));
@@ -369,6 +392,7 @@ export async function runChatTurn(opts: {
       messages.push({ role: "assistant", content: message.content });
       const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
       for (const use of toolUses) {
+        opts.signal?.throwIfAborted();
         results.push(await executeTool(use, { ctx, brandId, emit, attachments, briefDiff, jobRefs }));
       }
       messages.push({ role: "user", content: results });
@@ -398,10 +422,13 @@ export async function runChatTurn(opts: {
     if (Object.keys(briefDiff).length) attachments.briefDiff = briefDiff;
     if (jobRefs.length) attachments.jobRefs = jobRefs;
     if (!text.trim() && Object.keys(attachments).length === 0) return null;
-    // Only gaps the reply actually mentions count as raised; the rest are asked for again next turn.
+    // Track the gaps the reply actually mentions.
     const flagged = state.toRaise.filter((g) => mentionsGap(text, g)).map((g) => g.id);
     if (flagged.length) attachments.gapsRaised = flagged;
-    return appendMessage(conversationId, { role: "assistant", content: text.trim(), attachments });
+    return withBrandLock(brandId, async (tx, brand) => {
+      await requireBrandMembership(ctx, brand, tx);
+      return appendMessage(conversationId, { role: "assistant", content: text.trim(), attachments }, tx);
+    });
   }
 }
 
@@ -416,6 +443,7 @@ async function executeTool(
     jobRefs: string[];
   },
 ): Promise<Anthropic.Beta.BetaToolResultBlockParam> {
+  await getMemberBrand(s.ctx, s.brandId);
   const ok = (content: unknown): Anthropic.Beta.BetaToolResultBlockParam => ({
     type: "tool_result",
     tool_use_id: use.id,

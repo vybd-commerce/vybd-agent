@@ -1,19 +1,21 @@
 import { and, asc, desc, eq, inArray, isNull, sql as dsql } from "drizzle-orm";
 import { z } from "zod";
-import { db, schema } from "@/db";
+import { db, schema, type Transaction } from "@/db";
 import { briefFieldsSchema } from "@/lib/brief";
 import { canTransition, reachedStepIndex, jobType } from "@/lib/jobs/registry";
-import type { JobStatus } from "@/lib/jobs/types";
+import type { JobStatus, JobTypeDef } from "@/lib/jobs/types";
+import type { ProductView } from "@/lib/products";
 import { appUrl, devCheckoutAllowed, stripe } from "@/lib/stripe";
 import type { MessageAttachments } from "@/lib/types";
 import { type Ctx, ForbiddenError, InvalidStateError, NotFoundError } from "./context";
-import { advanceStage, getBrand, getMemberBrand, getOwnedBrand } from "./brands";
+import { advanceStage, getBrand, getMemberBrand, getOwnedBrand, withBrandLock, withMemberBrandLock, withOwnedBrandLock } from "./brands";
 import { builder } from "@/lib/builder/client";
 import { demoMode } from "@/lib/demo/script";
 import { wakeWorker } from "@/lib/worker-wake";
 import { hostResearch } from "@/lib/anthropic";
 import { ensureBuilderBrand, pullBrief } from "./builder-sync";
 import { latestBrief, updateBrandBrief } from "./brief";
+import { listProductsForBrand } from "./products";
 import { postToBrand, updateMessageAttachments } from "./conversations";
 import { emitBrandEvent, emitOpsEvent } from "./events";
 
@@ -21,20 +23,20 @@ export type Job = typeof schema.jobs.$inferSelect;
 export type JobEvent = typeof schema.jobEvents.$inferSelect;
 type Actor = JobEvent["actor"];
 
-async function loadJob(jobId: string) {
-  const job = await db.query.jobs.findFirst({ where: eq(schema.jobs.id, jobId) });
+async function loadJob(jobId: string, tx?: Transaction) {
+  const job = await (tx ?? db).query.jobs.findFirst({ where: eq(schema.jobs.id, jobId) });
   if (!job) throw new NotFoundError("Job not found");
   return job;
 }
 
-async function addEvent(jobId: string, kind: JobEvent["kind"], payload: Record<string, unknown>, actor: Actor, actorId?: string) {
-  const [event] = await db.insert(schema.jobEvents).values({ jobId, kind, payload, actor, actorId }).returning();
+async function addEvent(jobId: string, kind: JobEvent["kind"], payload: Record<string, unknown>, actor: Actor, actorId?: string, tx?: Transaction) {
+  const [event] = await (tx ?? db).insert(schema.jobEvents).values({ jobId, kind, payload, actor, actorId }).returning();
   return event;
 }
 
-async function notify(job: Job) {
-  await emitBrandEvent(job.brandId, { type: "job", jobId: job.id, status: job.status });
-  await emitOpsEvent({ jobId: job.id, status: job.status });
+async function notify(job: Job, tx?: Transaction) {
+  await emitBrandEvent(job.brandId, { type: "job", jobId: job.id, status: job.status }, tx);
+  await emitOpsEvent({ jobId: job.id, status: job.status }, tx);
 }
 
 /** Apply a status change. Guards the state machine with a compare-and-set on the old status. */
@@ -43,19 +45,20 @@ async function transition(
   to: JobStatus,
   actor: Actor,
   opts: { actorId?: string; set?: Partial<typeof schema.jobs.$inferInsert>; note?: string } = {},
+  tx?: Transaction,
 ) {
-  const job = await loadJob(jobId);
+  const job = await loadJob(jobId, tx);
   if (!canTransition(job.status, to)) {
     throw new InvalidStateError(`Job is ${job.status}; cannot move to ${to}`);
   }
-  const [updated] = await db
+  const [updated] = await (tx ?? db)
     .update(schema.jobs)
     .set({ ...opts.set, status: to, updatedAt: new Date() })
     .where(and(eq(schema.jobs.id, jobId), eq(schema.jobs.status, job.status)))
     .returning();
   if (!updated) throw new InvalidStateError("Job changed concurrently; retry");
-  await addEvent(jobId, "status", { from: job.status, to, ...(opts.note && { note: opts.note }) }, actor, opts.actorId);
-  await notify(updated);
+  await addEvent(jobId, "status", { from: job.status, to, ...(opts.note && { note: opts.note }) }, actor, opts.actorId, tx);
+  await notify(updated, tx);
   return updated;
 }
 
@@ -89,6 +92,7 @@ export async function getJob(ctx: Ctx, jobId: string) {
     .from(schema.jobEvents)
     .where(eq(schema.jobEvents.jobId, jobId))
     .orderBy(asc(schema.jobEvents.createdAt));
+  await getBrand(ctx, job.brandId);
   return jobView(job, events, { withDraft: ctx.role === "operator" });
 }
 
@@ -99,12 +103,12 @@ export async function listJobs(ctx: Ctx, brandId: string) {
     .from(schema.jobs)
     .where(eq(schema.jobs.brandId, brandId))
     .orderBy(desc(schema.jobs.createdAt));
-  if (jobs.length === 0) return [];
-  const events = await db
-    .select()
-    .from(schema.jobEvents)
-    .where(inArray(schema.jobEvents.jobId, jobs.map((j) => j.id)))
-    .orderBy(asc(schema.jobEvents.createdAt));
+  const events = jobs.length
+    ? await db.select().from(schema.jobEvents)
+        .where(inArray(schema.jobEvents.jobId, jobs.map((j) => j.id)))
+        .orderBy(asc(schema.jobEvents.createdAt))
+    : [];
+  await getBrand(ctx, brandId);
   return jobs.map((j) => jobView(j, events.filter((e) => e.jobId === j.id)));
 }
 
@@ -116,17 +120,34 @@ export async function quoteJob(ctx: Ctx, brandId: string, type: string, specInpu
   await getMemberBrand(ctx, brandId);
   const def = jobType(type);
   await def.precheck?.(brandId);
-  const brief = await latestBrief(brandId);
-  const drafted = def.draftSpec(brief.fields) as Record<string, unknown>;
-  const spec = def.specSchema.parse({ ...drafted, ...stripEmpty(specInput) }) as Record<string, unknown>;
-  const { priceCents, etaDays } = def.quote(spec);
-  const [job] = await db
-    .insert(schema.jobs)
-    .values({ brandId, type, spec, status: "quoted", priceCents, etaDays, fulfiller: def.fulfiller })
-    .returning();
-  await addEvent(job.id, "status", { from: null, to: "quoted" }, "agent");
-  await notify(job);
+  const job = await withMemberBrandLock(ctx, brandId, async (tx, brand) => {
+    const brief = await latestBrief(brand.id, tx);
+    const products = await productsFor(def, brand.id, tx);
+    const drafted = def.draftSpec(brief.fields, products) as Record<string, unknown>;
+    const spec = finalSpec(def, { ...drafted, ...stripEmpty(specInput) }, products);
+    const { priceCents, etaDays } = def.quote(spec);
+    const [quoted] = await tx.insert(schema.jobs)
+      .values({ brandId: brand.id, type, spec, status: "quoted", priceCents, etaDays, fulfiller: def.fulfiller })
+      .returning();
+    await addEvent(quoted.id, "status", { from: null, to: "quoted" }, "agent", undefined, tx);
+    await notify(quoted, tx);
+    return quoted;
+  });
   return getJob(ctx, job.id);
+}
+
+/** Only job types that use saved products pay for loading them. Read under the caller's lock, like the brief. */
+function productsFor(def: JobTypeDef, brandId: string, tx: Transaction) {
+  return def.withProducts ? listProductsForBrand(brandId, tx) : Promise.resolve([]);
+}
+
+/**
+ * Validate a spec and apply the job type's product step. Quotes and spec edits both come through here, so product
+ * lines always match the spec they sit in. The result is validated again: the step can drop blank product lines.
+ */
+function finalSpec(def: JobTypeDef, input: Record<string, unknown>, products: ProductView[], previous?: Record<string, unknown>) {
+  const spec = def.specSchema.parse(input);
+  return def.specSchema.parse(def.withProducts ? def.withProducts(spec, products, previous) : spec) as Record<string, unknown>;
 }
 
 function stripEmpty(input: Record<string, unknown>) {
@@ -137,12 +158,15 @@ function stripEmpty(input: Record<string, unknown>) {
 
 export async function updateJobSpec(ctx: Ctx, jobId: string, specInput: Record<string, unknown>) {
   const job = await loadJob(jobId);
-  await getMemberBrand(ctx, job.brandId);
-  if (job.status !== "quoted" && job.status !== "draft") throw new InvalidStateError("Spec can only change before approval");
-  const def = jobType(job.type);
-  const spec = def.specSchema.parse({ ...job.spec, ...specInput }) as Record<string, unknown>;
-  const { priceCents, etaDays } = def.quote(spec);
-  await transition(jobId, "quoted", "user", { actorId: ctx.userId, set: { spec, priceCents, etaDays }, note: "Spec edited" });
+  await withMemberBrandLock(ctx, job.brandId, async (tx, brand) => {
+    const current = await loadJob(jobId, tx);
+    if (current.status !== "quoted" && current.status !== "draft") throw new InvalidStateError("Spec can only change before approval");
+    const def = jobType(current.type);
+    // Re-derive product lines too: a swapped product or a changed MOQ must not leave stale saved details behind.
+    const spec = finalSpec(def, { ...current.spec, ...specInput }, await productsFor(def, brand.id, tx), current.spec);
+    const { priceCents, etaDays } = def.quote(spec);
+    await transition(jobId, "quoted", "user", { actorId: ctx.userId, set: { spec, priceCents, etaDays }, note: "Spec edited" }, tx);
+  });
   return getJob(ctx, jobId);
 }
 
@@ -157,7 +181,9 @@ export async function approveJob(ctx: Ctx, jobId: string): Promise<{ job: JobVie
 
   // BETA_FREE_JOBS=1: private beta runs every job without checkout.
   if (job.priceCents === 0 || process.env.BETA_FREE_JOBS === "1") {
-    await transition(jobId, "approved", "user", { actorId: ctx.userId, ...(job.priceCents > 0 && { note: "Free during beta" }) });
+    await withOwnedBrandLock(ctx, job.brandId, (tx) =>
+      transition(jobId, "approved", "user", { actorId: ctx.userId, ...(job.priceCents > 0 && { note: "Free during beta" }) }, tx),
+    );
     await startJob(jobId);
     return { job: await getJob(ctx, jobId) };
   }
@@ -189,7 +215,10 @@ export async function approveJob(ctx: Ctx, jobId: string): Promise<{ job: JobVie
     await db.update(schema.jobs).set({ stripeCheckoutSession: session.id }).where(eq(schema.jobs.id, jobId));
   }
   await addEvent(jobId, "progress", { note: "Checkout opened", checkout: true }, "user", ctx.userId);
-  return { job: await getJob(ctx, jobId), checkoutUrl };
+  const current = await getJob(ctx, jobId);
+  // The owner may have changed while the checkout was being prepared.
+  await getOwnedBrand(ctx, brand.id);
+  return { job: current, checkoutUrl };
 }
 
 /** Called by the Stripe webhook (or the dev checkout) once payment succeeds. Idempotent. */
@@ -226,29 +255,31 @@ async function startJob(jobId: string) {
 
 export async function cancelJob(ctx: Ctx, jobId: string) {
   const job = await loadJob(jobId);
-  await getOwnedBrand(ctx, job.brandId);
-  if (!["draft", "quoted"].includes(job.status)) throw new InvalidStateError("Only unpaid jobs can be cancelled here");
-  await transition(jobId, "cancelled", "user", { actorId: ctx.userId });
+  await withOwnedBrandLock(ctx, job.brandId, async (tx) => {
+    const current = await loadJob(jobId, tx);
+    if (!["draft", "quoted"].includes(current.status)) throw new InvalidStateError("Only unpaid jobs can be cancelled here");
+    await transition(jobId, "cancelled", "user", { actorId: ctx.userId }, tx);
+  });
   return getJob(ctx, jobId);
 }
 
 export async function acceptJob(ctx: Ctx, jobId: string) {
   const job = await loadJob(jobId);
-  await getOwnedBrand(ctx, job.brandId);
-  await transition(jobId, "accepted", "user", { actorId: ctx.userId });
+  await withOwnedBrandLock(ctx, job.brandId, (tx) => transition(jobId, "accepted", "user", { actorId: ctx.userId }, tx));
   return getJob(ctx, jobId);
 }
 
 /** Message inside the job thread. Founders and operators both post here. */
 export async function postJobMessage(ctx: Ctx, jobId: string, text: string) {
   const job = await loadJob(jobId);
-  const brand = await getBrand(ctx, job.brandId);
-  const isOwner = brand.ownerId === ctx.userId;
-  if (!isOwner && ctx.role !== "operator") throw new ForbiddenError("Not allowed");
-  const body = text.trim().slice(0, 4000);
-  if (!body) throw new InvalidStateError("Empty message");
-  await addEvent(jobId, "message", { text: body }, isOwner ? "user" : "operator", ctx.userId);
-  await notify(job);
+  await withBrandLock(job.brandId, async (tx, brand) => {
+    const isOwner = brand.ownerId === ctx.userId;
+    if (!isOwner && ctx.role !== "operator") throw new ForbiddenError("Not allowed");
+    const body = text.trim().slice(0, 4000);
+    if (!body) throw new InvalidStateError("Empty message");
+    await addEvent(jobId, "message", { text: body }, isOwner ? "user" : "operator", ctx.userId, tx);
+    await notify(await loadJob(jobId, tx), tx);
+  });
   return getJob(ctx, jobId);
 }
 
@@ -322,34 +353,36 @@ export class ResultValidationError extends Error {
 }
 
 /** Validate and attach a result, then summarize in chat and attach to the Brand Brain. */
-export async function deliverJob(jobId: string, rawResult: unknown, actor: Actor, actorId?: string) {
-  const job = await loadJob(jobId);
+export async function deliverJob(jobId: string, rawResult: unknown, actor: Actor, actorId?: string, tx?: Transaction) {
+  const job = await loadJob(jobId, tx);
   const def = jobType(job.type);
   const parsed = def.resultSchema.safeParse(rawResult);
   if (!parsed.success) throw new ResultValidationError(z.prettifyError(parsed.error));
   const result = parsed.data as Record<string, unknown>;
 
-  const delivered = await transition(jobId, "delivered", actor, { actorId, set: { result } });
-  await addEvent(jobId, "result", { summary: def.title }, actor, actorId);
-  await addEvent(jobId, "progress", { step: "delivered", note: "Delivered" }, actor, actorId);
+  const delivered = await transition(jobId, "delivered", actor, { actorId, set: { result } }, tx);
+  await addEvent(jobId, "result", { summary: def.title }, actor, actorId, tx);
+  await addEvent(jobId, "progress", { step: "delivered", note: "Delivered" }, actor, actorId, tx);
 
-  const brief = await latestBrief(job.brandId);
+  const brief = await latestBrief(job.brandId, tx);
   const { content, proposedEdits } = def.summarize(result, brief.fields);
   const attachments: MessageAttachments = { jobRefs: [jobId] };
   if (proposedEdits?.length) attachments.proposedEdits = proposedEdits;
-  await postToBrand(job.brandId, { content, attachments });
-  if (def.stageOnDelivery) await advanceStage(job.brandId, def.stageOnDelivery);
+  await postToBrand(job.brandId, { content, attachments }, tx);
+  if (def.stageOnDelivery) await advanceStage(job.brandId, def.stageOnDelivery, tx);
   return delivered;
 }
 
 /** The founder's assistant finished a host-run job. Validation errors go back to the assistant to fix. */
 export async function submitHostResult(ctx: Ctx, jobId: string, rawResult: unknown) {
   const job = await loadJob(jobId);
-  await getBrand(ctx, job.brandId);
-  if (!job.hostRun || job.status !== "in_progress") {
-    throw new InvalidStateError(`This job is ${job.status} and isn't waiting on your assistant`);
-  }
-  await deliverJob(jobId, rawResult, "agent", ctx.userId);
+  await withMemberBrandLock(ctx, job.brandId, async (tx) => {
+    const current = await loadJob(jobId, tx);
+    if (!current.hostRun || current.status !== "in_progress") {
+      throw new InvalidStateError(`This job is ${current.status} and isn't waiting on your assistant`);
+    }
+    await deliverJob(jobId, rawResult, "agent", ctx.userId, tx);
+  });
   return getJob(ctx, jobId);
 }
 
@@ -369,21 +402,29 @@ export async function applyProposedEdit(ctx: Ctx, messageId: string, index: numb
   const msg = await db.query.messages.findFirst({ where: eq(schema.messages.id, messageId) });
   if (!msg) throw new NotFoundError("Message not found");
   const conv = await db.query.conversations.findFirst({ where: eq(schema.conversations.id, msg.conversationId) });
-  await getMemberBrand(ctx, conv!.brandId);
+  if (!conv) throw new NotFoundError("Conversation not found");
+  const { brandId } = conv;
+  await getMemberBrand(ctx, brandId);
   const edits = msg.attachments.proposedEdits ?? [];
   const edit = edits[index];
   if (!edit) throw new NotFoundError("Edit not found");
   if (edit.applied) return msg;
   if (edit.builderProposalId) {
     // Accepting in the builder applies it there; pulling brings it into the cache and the live brief.
-    const { actAs, builderBrandId } = await ensureBuilderBrand(conv!.brandId);
+    const { actAs, builderBrandId } = await ensureBuilderBrand(brandId);
+    await getMemberBrand(ctx, brandId);
     await builder().acceptProposal(actAs, builderBrandId, edit.builderProposalId);
-    await pullBrief(conv!.brandId);
+    await pullBrief(brandId);
   } else {
-    await updateBrandBrief(ctx, conv!.brandId, briefFieldsSchema.parse(edit.patch), "job");
+    await updateBrandBrief(ctx, brandId, briefFieldsSchema.parse(edit.patch), "job");
   }
-  edits[index] = { ...edit, applied: true };
-  return updateMessageAttachments(messageId, { ...msg.attachments, proposedEdits: edits });
+  return withMemberBrandLock(ctx, brandId, async (tx) => {
+    const current = await tx.query.messages.findFirst({ where: eq(schema.messages.id, messageId) });
+    const proposedEdits = current?.attachments.proposedEdits;
+    if (!current || !proposedEdits?.[index]) throw new NotFoundError("Edit not found");
+    proposedEdits[index] = { ...proposedEdits[index], applied: true };
+    return updateMessageAttachments(messageId, { ...current.attachments, proposedEdits }, tx);
+  });
 }
 
 // ---------- Worker ----------

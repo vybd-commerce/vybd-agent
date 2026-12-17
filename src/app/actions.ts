@@ -7,10 +7,11 @@ import { z } from "zod";
 import { REFERRAL_COOKIE, signIn, signOut } from "@/auth";
 import { INVITE_COOKIE, approveWaitlist } from "@/lib/services/beta";
 import { briefFieldsSchema, type BriefFieldKey } from "@/lib/brief";
-import { createBrand, renameBrand, setShareSettings } from "@/lib/services/brands";
+import { createBrand, leaveBrand, removeBrandMember, renameBrand, setShareSettings, transferBrandOwnership } from "@/lib/services/brands";
 import { updateBrandBrief } from "@/lib/services/brief";
 import { createSharePage, feedbackInputSchema, submitFeedback } from "@/lib/services/feedback";
 import { acceptInvite, getOrCreateInvite, resetInvite } from "@/lib/services/invites";
+import { revokeConnectedAgent } from "@/lib/oauth";
 import { trustedClientIp } from "@/lib/rate-limit";
 import { sanitizeNext } from "@/app/login/safe-next";
 import {
@@ -81,6 +82,22 @@ export async function signOutAction() {
   await signOut({ redirectTo: "/login" });
 }
 
+// ---------- Settings ----------
+
+export async function revokeConnectedAgentAction(clientId: string): Promise<string | null> {
+  const { userId } = await requireCtx("/settings");
+  const id = z.string().min(1).max(255).safeParse(clientId);
+  if (!id.success) return "Invalid agent connection.";
+  try {
+    await revokeConnectedAgent(userId, id.data);
+  } catch (error) {
+    console.error("Failed to revoke agent connection", error);
+    return "Could not revoke access. Try again.";
+  }
+  revalidatePath("/settings");
+  return null;
+}
+
 // ---------- Brands ----------
 
 export async function newBrandAction() {
@@ -106,6 +123,31 @@ export async function shareSettingsAction(brandId: string, input: { hiddenFields
 
 export async function createSharePageAction(brandId: string) {
   return wrap(async () => createSharePage(await requireCtx(), brandId));
+}
+
+const membershipTarget = z.object({ brandId: z.uuid(), userId: z.string().min(1) });
+
+export async function removeBrandMemberAction(input: z.input<typeof membershipTarget>) {
+  return wrap(async () => {
+    const ctx = await requireCtx();
+    const { brandId, userId } = membershipTarget.parse(input);
+    await removeBrandMember(ctx, brandId, userId);
+  });
+}
+
+export async function leaveBrandAction(input: string) {
+  return wrap(async () => {
+    const ctx = await requireCtx();
+    await leaveBrand(ctx, z.uuid().parse(input));
+  });
+}
+
+export async function transferBrandOwnershipAction(input: z.input<typeof membershipTarget>) {
+  return wrap(async () => {
+    const ctx = await requireCtx();
+    const { brandId, userId } = membershipTarget.parse(input);
+    await transferBrandOwnership(ctx, brandId, userId);
+  });
 }
 
 // ---------- Invites ----------
