@@ -46,6 +46,19 @@ describe("loopback redirect ports", () => {
   });
 });
 
+describe("agentForClientName", () => {
+  it("maps registered client names to agents", async () => {
+    const { agentForClientName } = await import("@/lib/oauth");
+    expect(agentForClientName("Claude")).toBe("claude");
+    expect(agentForClientName("claude-code (vybd)")).toBe("claude-code");
+    expect(agentForClientName("Codex")).toBe("codex");
+    expect(agentForClientName("ChatGPT")).toBe("chatgpt");
+    expect(agentForClientName("Cursor")).toBe("cursor");
+    expect(agentForClientName("MCP Inspector")).toBe("other");
+    expect(agentForClientName(null)).toBe("other");
+  });
+});
+
 describe("scopes", () => {
   it("keeps known scopes in a stable order and drops unknown ones", () => {
     expect(parseRequestedScopes("jobs:approve brand:read openid")).toEqual(["brand:read", "jobs:approve"]);
