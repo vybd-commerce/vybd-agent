@@ -11,6 +11,7 @@ import { createBrand, leaveBrand, removeBrandMember, renameBrand, setShareSettin
 import { updateBrandBrief } from "@/lib/services/brief";
 import { createSharePage, feedbackInputSchema, submitFeedback } from "@/lib/services/feedback";
 import { acceptInvite, getOrCreateInvite, resetInvite } from "@/lib/services/invites";
+import { revokeConnectedAgent } from "@/lib/oauth";
 import { trustedClientIp } from "@/lib/rate-limit";
 import { sanitizeNext } from "@/app/login/safe-next";
 import {
@@ -79,6 +80,22 @@ export async function signInWithGitHub(formData: FormData) {
 
 export async function signOutAction() {
   await signOut({ redirectTo: "/login" });
+}
+
+// ---------- Settings ----------
+
+export async function revokeConnectedAgentAction(clientId: string): Promise<string | null> {
+  const { userId } = await requireCtx("/settings");
+  const id = z.string().min(1).max(255).safeParse(clientId);
+  if (!id.success) return "Invalid agent connection.";
+  try {
+    await revokeConnectedAgent(userId, id.data);
+  } catch (error) {
+    console.error("Failed to revoke agent connection", error);
+    return "Could not revoke access. Try again.";
+  }
+  revalidatePath("/settings");
+  return null;
 }
 
 // ---------- Brands ----------

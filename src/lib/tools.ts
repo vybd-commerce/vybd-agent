@@ -398,7 +398,7 @@ export async function runTool(name: string, rawInput: unknown, tc: ToolContext) 
   if (!toolAllowed(def, effectiveScopes(tc.surface, tc.scopes))) {
     return {
       ok: false as const,
-      error: `${name} needs the ${def.scope} permission (“${SCOPES[def.scope]}”), which the founder didn't allow for this connection. They can do this in the Vybd web app, or disconnect and reconnect Vybd and leave that permission ticked on the consent screen.`,
+      error: `${name} needs the ${def.scope} permission (“${SCOPES[def.scope]}”), which the founder didn't allow for this connection. The founder can do this in the Vybd web app, or revoke this agent in Settings → Connected agents and reconnect it with that permission selected on the consent screen.`,
     };
   }
   const parsed = def.input.safeParse(rawInput);

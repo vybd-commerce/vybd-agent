@@ -92,6 +92,13 @@
       "when": 1797368585124,
       "tag": "0012_products",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797462960915,
+      "tag": "0013_connected_agents",
+      "breakpoints": true
     }
   ]
 }

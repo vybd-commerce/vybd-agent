@@ -379,7 +379,7 @@ export const oauthCodes = pgTable("oauth_codes", {
   scope: text("scope"),
   resource: text("resource"),
   expiresAt: timestamp("expires_at").notNull(),
-});
+}, (t) => [index("oauth_codes_user_client_idx").on(t.userId, t.clientId)]);
 
 export const oauthTokens = pgTable("oauth_tokens", {
   id: uuid("id").primaryKey().defaultRandom(),
@@ -395,7 +395,9 @@ export const oauthTokens = pgTable("oauth_tokens", {
   expiresAt: timestamp("expires_at").notNull(),
   revokedAt: timestamp("revoked_at"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
-});
+  connectedAt: timestamp("connected_at").notNull().defaultNow(),
+  lastUsedAt: timestamp("last_used_at"),
+}, (t) => [index("oauth_tokens_user_client_idx").on(t.userId, t.clientId)]);
 
 // ---------- Private beta ----------
 
