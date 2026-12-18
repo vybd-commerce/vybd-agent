@@ -316,10 +316,15 @@ export const TOOLS = [
   tool({
     name: "get_readiness",
     scope: "brand:read",
-    description: "Check whether a brand is ready for supply chain handoff. Returns pass or fail for each rule and the next action.",
+    description: "Check whether a brand is ready for supply chain handoff. Returns each rule's status, the next action, and whether the brief may be out of date.",
     input: z.object({ brandId }),
     brandScoped: true,
     handler: async ({ brandId }, { ctx }) => getReadiness(ctx, brandId),
+    headline: ({ rules, briefStale }) => {
+      const unmet = rules.find((rule) => !rule.passed);
+      const status = unmet ? `Not ready for supply chain. First unmet check is “${unmet.label}”.` : "Ready for supply chain.";
+      return briefStale ? `${status} Based on the last synced brief, which may be out of date.` : status;
+    },
   }),
   tool({
     name: "list_products",

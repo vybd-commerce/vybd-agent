@@ -19,18 +19,16 @@ export function computeReadiness({ brief, jobs, products }: ReadinessInput) {
     {
       key: "usable_brief",
       label: "Usable brand brief",
-      passed: !brief.stale && isUsable(brief.fields),
-      action: brief.stale
-        ? "Refresh the brand brief and check readiness again."
-        : "Fill in the brand brief's one-liner, customer, and positioning.",
+      passed: isUsable(brief.fields),
+      action: "Fill in the brand brief's one-liner, customer, and positioning.",
     },
     {
       key: "positioning_accepted",
       label: "Positioning accepted",
       passed: jobs.some((job) => job.type === "positioning" && job.status === "accepted"),
       action: completed("positioning")
-        ? "Review and accept the positioning job delivery."
-        : "Complete a positioning job, then review and accept its delivery.",
+        ? "The brand owner can review the positioning result and select Accept delivery in the Jobs tab."
+        : "Complete a positioning job, then have the brand owner select Accept delivery in the Jobs tab.",
     },
     {
       key: "customer_research_done",
@@ -56,5 +54,5 @@ export function computeReadiness({ brief, jobs, products }: ReadinessInput) {
 
   const rules = checks.map(({ action, ...rule }) => ({ ...rule, nextAction: rule.passed ? null : action }));
   const next = rules.find((rule) => !rule.passed);
-  return { ready: !next, rules, nextAction: next?.nextAction ?? null };
+  return { ready: !next, briefStale: brief.stale, rules, nextAction: next?.nextAction ?? null };
 }

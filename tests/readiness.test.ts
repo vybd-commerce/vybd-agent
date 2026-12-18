@@ -17,7 +17,7 @@ const ready = {
 describe("supply chain readiness", () => {
   it("passes all five rules when the brand is ready", () => {
     const result = computeReadiness(ready);
-    expect(result).toMatchObject({ ready: true, nextAction: null });
+    expect(result).toMatchObject({ ready: true, briefStale: false, nextAction: null });
     expect(result.rules).toHaveLength(5);
     expect(result.rules.every((rule) => rule.passed && rule.nextAction === null)).toBe(true);
   });
@@ -36,10 +36,16 @@ describe("supply chain readiness", () => {
     expect(result.rules.find((rule) => rule.key === "usable_brief")?.passed).toBe(false);
   });
 
-  it("asks for a refresh when the brief only has stale cached data", () => {
+  it("keeps a usable cached brief passing and flags it as stale", () => {
     const result = computeReadiness({ ...ready, brief: { ...ready.brief, stale: true } });
-    expect(result.ready).toBe(false);
-    expect(result.nextAction).toMatch(/refresh/i);
+    expect(result).toMatchObject({ ready: true, briefStale: true, nextAction: null });
+    expect(result.rules.find((rule) => rule.key === "usable_brief")?.passed).toBe(true);
+  });
+
+  it("reports the missing brief fields when no usable cached brief is available", () => {
+    const result = computeReadiness({ ...ready, brief: { fields: {}, stale: true } });
+    expect(result).toMatchObject({ ready: false, briefStale: true });
+    expect(result.nextAction).toMatch(/one-liner, customer, and positioning/);
   });
 
   it("requires positioning acceptance and tells the founder to accept a delivered job", () => {
@@ -48,7 +54,7 @@ describe("supply chain readiness", () => {
       jobs: [...ready.jobs.slice(1), { type: "positioning", status: "delivered" }],
     });
     expect(result.rules.find((rule) => rule.key === "positioning_accepted")?.passed).toBe(false);
-    expect(result.nextAction).toMatch(/review and accept/i);
+    expect(result.nextAction).toMatch(/brand owner.*Accept delivery.*Jobs tab/);
   });
 
   it.each([

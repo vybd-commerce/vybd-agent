@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { db, schema, sql } from "@/db";
 import { createMcpServer } from "@/lib/mcp/server";
 import { createBrand } from "@/lib/services/brands";
+import * as builderSync from "@/lib/services/builder-sync";
 import { upsertProduct } from "@/lib/services/products";
 import { runTool } from "@/lib/tools";
 
@@ -36,7 +37,8 @@ it("reports readiness over web and read-only MCP using evidence from the request
   if (!web.ok) throw new Error(web.error);
   expect(web).toMatchObject({
     ok: true,
-    result: { ready: false, rules: expect.arrayContaining([{ key: "market_snapshot_delivered", label: "Market snapshot delivered", passed: false, nextAction: expect.any(String) }]) },
+    headline: "Not ready for supply chain. First unmet check is “Market snapshot delivered”.",
+    result: { ready: false, briefStale: false, rules: expect.arrayContaining([{ key: "market_snapshot_delivered", label: "Market snapshot delivered", passed: false, nextAction: expect.any(String) }]) },
   });
   expect(await runTool("get_readiness", { brandId }, { ctx: otherCtx, surface: "web" })).toMatchObject({ ok: false });
   expect(await runTool("get_readiness", { brandId }, { ctx, surface: "mcp", scopes: [] })).toMatchObject({ ok: false });
@@ -51,7 +53,25 @@ it("reports readiness over web and read-only MCP using evidence from the request
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     const response = await client.callTool({ name: "get_readiness", arguments: { brandId } });
     expect(response.isError).not.toBe(true);
-    expect(response.content).toEqual([{ type: "text", text: expect.stringContaining('"ready": true') }]);
+    expect(response.content).toEqual([
+      { type: "text", text: "Ready for supply chain." },
+      { type: "text", text: expect.stringContaining('"ready": true') },
+    ]);
+
+    const pullBrief = vi.spyOn(builderSync, "pullBrief").mockResolvedValue({ stale: true });
+    try {
+      const brief = await runTool("get_brand_brief", { brandId }, { ctx, surface: "web" });
+      expect(brief).toMatchObject({ ok: true, result: { usable: true, stale: true } });
+
+      const stale = await client.callTool({ name: "get_readiness", arguments: { brandId } });
+      expect(stale.isError).not.toBe(true);
+      expect(stale.content).toEqual([
+        { type: "text", text: "Ready for supply chain. Based on the last synced brief, which may be out of date." },
+        { type: "text", text: expect.stringContaining('"briefStale": true') },
+      ]);
+    } finally {
+      pullBrief.mockRestore();
+    }
   } finally {
     await client.close();
   }
