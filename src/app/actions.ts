@@ -229,8 +229,8 @@ export async function acceptJobAction(jobId: string) {
   return wrap(async () => (await acceptJob(await requireCtx(), jobId)).id);
 }
 
-export async function postJobMessageAction(jobId: string, text: string) {
-  return wrap(async () => (await postJobMessage(await requireCtx(), jobId, text)).id);
+export async function postJobMessageAction(jobId: string, text: string, opts?: { asOperator?: boolean }) {
+  return wrap(async () => (await postJobMessage(await requireCtx(), jobId, text, opts)).id);
 }
 
 export async function applyProposedEditAction(messageId: string, index: number) {

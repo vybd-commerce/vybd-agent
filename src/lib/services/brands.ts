@@ -56,8 +56,8 @@ async function findMembership(brandId: string, userId: string, connection: DB | 
   });
 }
 
-export async function isMember(brandId: string, userId: string) {
-  return Boolean(await findMembership(brandId, userId));
+export async function isMember(brandId: string, userId: string, connection: DB | Transaction = db) {
+  return Boolean(await findMembership(brandId, userId, connection));
 }
 
 /** Lock the brand before checking roles or changing membership-dependent rows. */
@@ -271,7 +271,7 @@ export async function getMemberBrand(ctx: Ctx, brandId: string): Promise<Brand> 
 
 export async function getOwnedBrand(ctx: Ctx, brandId: string): Promise<Brand> {
   const brand = await getBrand(ctx, brandId);
-  if (brand.ownerId !== ctx.userId) throw new ForbiddenError("Not your brand");
+  requireBrandOwner(ctx, brand);
   return brand;
 }
 
