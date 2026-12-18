@@ -3,7 +3,8 @@ import { z } from "zod";
 import { db, schema, type Transaction } from "@/db";
 import { briefFieldsSchema } from "@/lib/brief";
 import { canTransition, reachedStepIndex, jobType } from "@/lib/jobs/registry";
-import type { JobStatus } from "@/lib/jobs/types";
+import type { JobStatus, JobTypeDef } from "@/lib/jobs/types";
+import type { ProductView } from "@/lib/products";
 import { appUrl, devCheckoutAllowed, stripe, stripeConfigured } from "@/lib/stripe";
 import type { MessageAttachments } from "@/lib/types";
 import { type Ctx, ForbiddenError, InvalidStateError, NotFoundError } from "./context";
@@ -14,6 +15,7 @@ import { wakeWorker } from "@/lib/worker-wake";
 import { hostResearch } from "@/lib/anthropic";
 import { ensureBuilderBrand, pullBrief } from "./builder-sync";
 import { latestBrief, updateBrandBrief } from "./brief";
+import { listProductsForBrand } from "./products";
 import { postToBrand, updateMessageAttachments } from "./conversations";
 import { emitBrandEvent, emitOpsEvent } from "./events";
 
@@ -134,8 +136,9 @@ export async function quoteJob(ctx: Ctx, brandId: string, type: string, specInpu
   await def.precheck?.(brandId);
   const job = await withMemberBrandLock(ctx, brandId, async (tx, brand) => {
     const brief = await latestBrief(brand.id, tx);
-    const drafted = def.draftSpec(brief.fields) as Record<string, unknown>;
-    const spec = def.specSchema.parse({ ...drafted, ...stripEmpty(specInput) }) as Record<string, unknown>;
+    const products = await productsFor(def, brand.id, tx);
+    const drafted = def.draftSpec(brief.fields, products) as Record<string, unknown>;
+    const spec = finalSpec(def, { ...drafted, ...stripEmpty(specInput) }, products);
     const { priceCents, etaDays } = def.quote(spec);
     const [quoted] = await tx.insert(schema.jobs)
       .values({ brandId: brand.id, type, spec, status: "quoted", priceCents, etaDays, fulfiller: def.fulfiller })
@@ -145,6 +148,20 @@ export async function quoteJob(ctx: Ctx, brandId: string, type: string, specInpu
     return quoted;
   });
   return getJob(ctx, job.id);
+}
+
+/** Only job types that use saved products pay for loading them. Read under the caller's lock, like the brief. */
+function productsFor(def: JobTypeDef, brandId: string, tx: Transaction) {
+  return def.withProducts ? listProductsForBrand(brandId, tx) : Promise.resolve([]);
+}
+
+/**
+ * Validate a spec and apply the job type's product step. Quotes and spec edits both come through here, so product
+ * lines always match the spec they sit in. The result is validated again: the step can drop blank product lines.
+ */
+function finalSpec(def: JobTypeDef, input: Record<string, unknown>, products: ProductView[], previous?: Record<string, unknown>) {
+  const spec = def.specSchema.parse(input);
+  return def.specSchema.parse(def.withProducts ? def.withProducts(spec, products, previous) : spec) as Record<string, unknown>;
 }
 
 function stripEmpty(input: Record<string, unknown>) {
@@ -172,11 +189,12 @@ async function expireCheckoutSession(sessionId: string | null | undefined) {
 
 export async function updateJobSpec(ctx: Ctx, jobId: string, specInput: Record<string, unknown>) {
   const job = await loadJob(jobId);
-  const staleSessionId = await withMemberBrandLock(ctx, job.brandId, async (tx) => {
+  const staleSessionId = await withMemberBrandLock(ctx, job.brandId, async (tx, brand) => {
     const current = await loadJob(jobId, tx);
     if (current.status !== "quoted" && current.status !== "draft") throw new InvalidStateError("Spec can only change before approval");
     const def = jobType(current.type);
-    const spec = def.specSchema.parse({ ...current.spec, ...specInput }) as Record<string, unknown>;
+    // Re-derive product lines too: a swapped product or a changed MOQ must not leave stale saved details behind.
+    const spec = finalSpec(def, { ...current.spec, ...specInput }, await productsFor(def, brand.id, tx), current.spec);
     const { priceCents, etaDays } = def.quote(spec);
     await transition(
       jobId,
@@ -219,25 +237,44 @@ export async function approveJob(ctx: Ctx, jobId: string): Promise<{ job: JobVie
   if (devCheckoutAllowed()) {
     checkoutUrl = `${appUrl()}/dev/checkout/${job.id}`;
   } else {
-    const session = await stripe().checkout.sessions.create({
-      mode: "payment",
-      line_items: [
-        {
-          quantity: 1,
-          price_data: {
-            currency: "usd",
-            unit_amount: job.priceCents,
-            product_data: { name: `${def.title} — ${brand.name}`, description: def.deliverable },
+    let existingUrl: string | null = null;
+    if (job.stripeCheckoutSession) {
+      try {
+        const existing = await stripe().checkout.sessions.retrieve(job.stripeCheckoutSession);
+        if (existing.status === "complete" || existing.payment_status === "paid") {
+          throw new InvalidStateError("Payment is already processing; refresh in a moment");
+        }
+        if (existing.status === "open" && existing.url) {
+          existingUrl = existing.url;
+          sessionId = existing.id;
+        }
+      } catch (err) {
+        if (err instanceof InvalidStateError) throw err;
+      }
+    }
+    if (existingUrl) {
+      checkoutUrl = existingUrl;
+    } else {
+      const session = await stripe().checkout.sessions.create({
+        mode: "payment",
+        line_items: [
+          {
+            quantity: 1,
+            price_data: {
+              currency: "usd",
+              unit_amount: job.priceCents,
+              product_data: { name: `${def.title} — ${brand.name}`, description: def.deliverable },
+            },
           },
-        },
-      ],
-      metadata: { jobId: job.id, brandId: brand.id },
-      payment_intent_data: { metadata: { jobId: job.id } },
-      success_url: `${back}&paid=1`,
-      cancel_url: back,
-    });
-    checkoutUrl = session.url!;
-    sessionId = session.id;
+        ],
+        metadata: { jobId: job.id, brandId: brand.id },
+        payment_intent_data: { metadata: { jobId: job.id } },
+        success_url: `${back}&paid=1`,
+        cancel_url: back,
+      });
+      checkoutUrl = session.url!;
+      sessionId = session.id;
+    }
   }
   let supersededSessionId: string | null = null;
   try {
@@ -260,6 +297,26 @@ export async function approveJob(ctx: Ctx, jobId: string): Promise<{ job: JobVie
   return { job: await getJob(ctx, jobId), checkoutUrl };
 }
 
+async function addStaleRejectionNoteOnce(
+  tx: Transaction,
+  job: Job,
+  note: string,
+  sessionId: string | undefined,
+  paymentIntent: string | null,
+) {
+  const existing = await tx.query.jobEvents.findFirst({
+    where: and(
+      eq(schema.jobEvents.jobId, job.id),
+      eq(schema.jobEvents.kind, "progress"),
+      dsql`${schema.jobEvents.payload}->>'staleSessionId' = ${sessionId ?? ""}`,
+      dsql`coalesce(${schema.jobEvents.payload}->>'paymentIntent', '') = ${paymentIntent ?? ""}`,
+    ),
+  });
+  if (existing) return;
+  await addEvent(job.id, "progress", { note, staleSessionId: sessionId ?? "", paymentIntent }, "system", undefined, tx);
+  await notify(job, tx);
+}
+
 /** Called by the Stripe webhook (or the dev checkout) once payment succeeds. Idempotent. */
 export async function markJobPaid(jobId: string, paymentIntent: string | null, opts: { sessionId?: string } = {}) {
   const job = await loadJob(jobId);
@@ -269,29 +326,20 @@ export async function markJobPaid(jobId: string, paymentIntent: string | null, o
 
     if (current.status !== "quoted") {
       if (mismatchedSession && current.stripePaymentIntent !== paymentIntent) {
-        await addEvent(
-          jobId,
-          "progress",
-          { note: "Stale checkout payment rejected", staleSessionId: opts.sessionId, paymentIntent },
-          "system",
-          undefined,
-          tx,
-        );
+        await addStaleRejectionNoteOnce(tx, current, "Stale checkout payment rejected", opts.sessionId, paymentIntent);
         return { kind: "refund" as const, job: current };
       }
       return { kind: "already_processed" as const, job: current };
     }
 
     if (mismatchedSession) {
-      await addEvent(
-        jobId,
-        "progress",
-        { note: "Payment for an outdated quote was rejected and queued for refund", staleSessionId: opts.sessionId, paymentIntent },
-        "system",
-        undefined,
+      await addStaleRejectionNoteOnce(
         tx,
+        current,
+        "Payment for an outdated quote was rejected and queued for refund",
+        opts.sessionId,
+        paymentIntent,
       );
-      await notify(current, tx);
       return { kind: "refund" as const, job: current };
     }
 
@@ -311,7 +359,11 @@ export async function markJobPaid(jobId: string, paymentIntent: string | null, o
           { idempotencyKey: `stale-refund-${jobId}-${opts.sessionId ?? paymentIntent}` },
         );
       } catch (err) {
+        if ((err as { code?: string })?.code === "charge_already_refunded") {
+          return outcome.job;
+        }
         console.error(`[ops] Failed to refund stale payment ${paymentIntent} for job ${jobId}:`, err);
+        throw err;
       }
     } else {
       console.warn(`[ops] Rejected stale checkout session ${opts.sessionId} for job ${jobId}; manual refund required if charged`);

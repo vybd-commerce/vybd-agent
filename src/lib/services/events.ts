@@ -8,6 +8,7 @@ export type BrandEvent =
   | { type: "brand" }
   | { type: "membership" }
   | { type: "lanes" }
+  | { type: "products" }
   | { type: "feedback" };
 
 // Channel names must be identifiers; uuids contain dashes.

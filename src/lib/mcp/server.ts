@@ -29,7 +29,7 @@ export function mcpPreamble(scopes: readonly Scope[]) {
     );
   } else if (read) {
     parts.push(
-      `This connection is read-only: it can read brands, briefs, jobs and lanes but can't change anything. Start by calling list_brands. When the founder wants to create or change something, send them to ${web}.`,
+      `This connection is read-only: it can read brands, briefs, products, jobs and lanes but can't change anything. Start by calling list_brands. When the founder wants to create or change something, send them to ${web}.`,
     );
   } else {
     parts.push(`This connection can't read brands, briefs or jobs; only use the tools you've been given. Send the founder to ${appUrl()} for the rest.`);
@@ -133,6 +133,11 @@ export function activityLine(tool: string, args: unknown, result: unknown): { br
       return { brandId: String(r.brandId), summary: `Claimed the ${r.title} lane` };
     case "release_lane":
       return { brandId: String(r.brandId), summary: `Released the ${r.title} lane` };
+    case "upsert_product":
+      if (!r.changed) return null;
+      return { brandId: String(r.brandId), summary: `${r.created ? "Added" : "Updated"} the product ${r.name}` };
+    case "remove_product":
+      return { brandId: String(r.brandId), summary: `Removed the product ${r.name}` };
     case "add_task":
     case "update_task": {
       const title = String(r.title).replace(/\s+/g, " ").trim();
@@ -265,6 +270,28 @@ Run a market snapshot for ${brand ? `my brand "${brand}"` : "my most recent bran
             text: `${preamble}
 
 Run customer research for ${brand ? `my brand "${brand}"` : "my most recent brand"}. Steps: list_brands, get_brand_brief (if it isn't usable yet, ask me the missing questions first), quote_job with type customer_research, then approve_job (I approve). If the job returns researchTask, use any share-page feedback included in it plus your own web search and call submit_job_result. If it's rejected, fix and resubmit. Finish with the top customer segments, willingness-to-pay range, and the web link.`,
+          },
+        },
+      ],
+    }),
+  );
+
+  if (has("brand:read", "brand:write", "jobs:approve")) server.registerPrompt(
+    "run_positioning",
+    {
+      title: "Work on positioning",
+      description: "Map how competitors position themselves and compare 3 positioning options with trade-offs, proof needed and sources.",
+      argsSchema: { brand: z.string().optional().describe("Brand name; defaults to the most recent") },
+    },
+    ({ brand }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `${preamble}
+
+Work on positioning for ${brand ? `my brand "${brand}"` : "my most recent brand"}. Steps: list_brands, get_brand_brief (if it has no one-liner or customer yet, ask me first), quote_job with type positioning, then approve_job (I approve). If the job returns researchTask, do that research yourself with web search and call submit_job_result. If it's rejected, fix and resubmit. Finish with the 3 options and what each gives up, your recommendation, and the web link. Don't change the brief's positioning until I pick one.`,
           },
         },
       ],

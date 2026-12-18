@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, usePathname } from "next/navigation";
 import { useState } from "react";
 import { newBrandAction, signOutAction } from "@/app/actions";
 import { STAGES, type Stage } from "@/lib/types";
@@ -21,6 +21,7 @@ export function Sidebar({
   isOperator: boolean;
 }) {
   const params = useParams<{ id?: string }>();
+  const isSettings = usePathname() === "/settings";
   const [open, setOpen] = useState(false);
   const stageLabel = (s: Stage) => STAGES.find((x) => x.key === s)?.label;
 
@@ -77,6 +78,14 @@ export function Sidebar({
               Ops console
             </Link>
           )}
+          <Link
+            href="/settings"
+            onClick={() => setOpen(false)}
+            aria-current={isSettings ? "page" : undefined}
+            className={`text-[12px] hover:text-ink ${isSettings ? "font-semibold text-ink" : "text-ink-2"}`}
+          >
+            Settings
+          </Link>
           <form action={signOutAction} className="group flex items-center gap-2.5">
             <PersonAvatar name={name || email} />
             <span className="min-w-0 flex-1 truncate text-[13px]" title={email}>
