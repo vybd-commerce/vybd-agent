@@ -21,7 +21,7 @@ export async function POST(req: Request) {
     const jobId = session.metadata?.jobId;
     if (jobId && session.payment_status === "paid") {
       const pi = typeof session.payment_intent === "string" ? session.payment_intent : (session.payment_intent?.id ?? null);
-      await markJobPaid(jobId, pi);
+      await markJobPaid(jobId, pi, { sessionId: session.id });
     }
   }
   return Response.json({ received: true });

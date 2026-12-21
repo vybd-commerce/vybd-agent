@@ -283,25 +283,36 @@ function SuppliersResultView({ result }: { result: SuppliersResult }) {
   );
 }
 
-export function JobThread({ job, asOperator }: { job: JobView; asOperator?: boolean }) {
+export function JobThread({ job, asOperator, viewerId }: { job: JobView; asOperator?: boolean; viewerId?: string }) {
   const [text, setText] = useState("");
   const [pending, start] = useTransition();
   const [error, setError] = useState<string | null>(null);
   const messages = job.events.filter((e) => e.kind === "message");
-  const mine = asOperator ? "operator" : "user";
   return (
     <section>
-      <p className="mb-2 text-[12px] text-ink-3">{asOperator ? "Thread with the founder" : "Message your operator"}</p>
+      <p className="mb-2 text-[12px] text-ink-3">{asOperator ? "Thread with the team" : "Message your operator"}</p>
       {messages.length > 0 && (
         <ul className="mb-3 space-y-2">
-          {messages.map((m) => (
-            <li key={m.id} className={`flex ${m.actor === mine ? "justify-end" : ""}`}>
-              <div className={`max-w-[85%] rounded-xl px-3 py-1.5 ${m.actor === mine ? "bg-subtle" : "border border-line"}`}>
-                <p className="text-[11px] text-ink-3">{m.actor === "operator" ? "Operator" : "Founder"}</p>
-                <p className="whitespace-pre-wrap">{String(m.payload.text)}</p>
-              </div>
-            </li>
-          ))}
+          {messages.map((m) => {
+            const isStaff = m.actor === "operator";
+            const isMine = asOperator ? isStaff : m.actor === "user" && (!viewerId || m.actorId === viewerId);
+            const author = isStaff ? "Operator" : (m.authorName ?? (m.actorId ? "Former member" : "Founder"));
+            return (
+              <li key={m.id} className={`flex ${isMine ? "justify-end" : ""}`}>
+                <div className={`max-w-[85%] rounded-xl px-3 py-1.5 ${isMine ? "bg-subtle" : "border border-line"}`}>
+                  <p className="flex items-center gap-1.5 text-[11px] text-ink-3">
+                    <span>{author}</span>
+                    {isStaff && (
+                      <span className="rounded bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] font-medium tracking-wide text-accent-text uppercase">
+                        Vybd staff
+                      </span>
+                    )}
+                  </p>
+                  <p className="whitespace-pre-wrap">{String(m.payload.text)}</p>
+                </div>
+              </li>
+            );
+          })}
         </ul>
       )}
       <form
@@ -310,7 +321,7 @@ export function JobThread({ job, asOperator }: { job: JobView; asOperator?: bool
           const t = text.trim();
           if (!t) return;
           start(async () => {
-            const res = await postJobMessageAction(job.id, t);
+            const res = await postJobMessageAction(job.id, t, { asOperator });
             if (!res.ok) return setError(res.error);
             setText("");
             setError(null);
@@ -321,7 +332,7 @@ export function JobThread({ job, asOperator }: { job: JobView; asOperator?: bool
         <input
           value={text}
           onChange={(e) => setText(e.target.value)}
-          placeholder={asOperator ? "Ask the founder something" : "Ask a question about this job"}
+          placeholder={asOperator ? "Message the team" : "Ask a question about this job"}
           aria-label="Message"
           className="h-9 min-w-0 flex-1 rounded-lg border border-line px-3 outline-none focus:border-focus"
         />
@@ -336,18 +347,23 @@ export function JobThread({ job, asOperator }: { job: JobView; asOperator?: bool
 
 function JobDetail({
   job,
+  viewerId,
+  isOwner,
   editingSpec,
   setEditingSpec,
   onBack,
   onOpenSnapshot,
 }: {
   job: JobView;
+  viewerId: string;
+  isOwner: boolean;
   editingSpec: boolean;
   setEditingSpec: (v: boolean) => void;
   onBack: () => void;
   onOpenSnapshot: () => void;
 }) {
   const [pending, start] = useTransition();
+  const [acceptError, setAcceptError] = useState<string | null>(null);
   const finished = job.status === "delivered" || job.status === "accepted";
   const notes: Record<string, string> = {};
   for (const e of job.events) {
@@ -372,7 +388,7 @@ function JobDetail({
         </p>
       </div>
 
-      {job.status === "quoted" && !editingSpec && <QuoteCard job={job} onEditSpec={() => setEditingSpec(true)} />}
+      {job.status === "quoted" && !editingSpec && <QuoteCard job={job} isOwner={isOwner} onEditSpec={() => setEditingSpec(true)} />}
 
       <section>
         <div className="mb-2 flex items-baseline justify-between">
@@ -422,25 +438,38 @@ function JobDetail({
           ) : (
             <pre className="overflow-x-auto rounded-lg bg-subtle p-2 text-[12px]">{JSON.stringify(job.result, null, 2)}</pre>
           )}
-          {job.status === "delivered" && (
-            <button
-              disabled={pending}
-              onClick={() => start(async () => void (await acceptJobAction(job.id)))}
-              className="mt-3 h-8 rounded-full bg-accent px-3 text-[13px] font-medium text-accent-ink disabled:opacity-60"
-            >
-              Accept delivery
-            </button>
-          )}
+          {job.status === "delivered" &&
+            (isOwner ? (
+              <>
+                <button
+                  disabled={pending}
+                  onClick={() =>
+                    start(async () => {
+                      const res = await acceptJobAction(job.id);
+                      setAcceptError(res.ok ? null : res.error);
+                    })
+                  }
+                  className="mt-3 h-8 rounded-full bg-accent px-3 text-[13px] font-medium text-accent-ink disabled:opacity-60"
+                >
+                  Accept delivery
+                </button>
+                {acceptError && <p className="mt-1 text-[13px] text-danger">{acceptError}</p>}
+              </>
+            ) : (
+              <p className="mt-3 text-[12px] text-ink-3">Only the brand owner can accept delivery.</p>
+            ))}
         </section>
       )}
 
-      {job.fulfiller !== "agent" && !["cancelled", "draft"].includes(job.status) && <JobThread job={job} />}
+      {job.fulfiller !== "agent" && !["cancelled", "draft"].includes(job.status) && <JobThread job={job} viewerId={viewerId} />}
     </div>
   );
 }
 
 export function JobsTab(props: {
   jobs: JobView[];
+  viewerId: string;
+  isOwner: boolean;
   selectedId: string | null;
   setSelectedId: (id: string | null) => void;
   editingSpec: boolean;
@@ -452,6 +481,8 @@ export function JobsTab(props: {
     return (
       <JobDetail
         job={selected}
+        viewerId={props.viewerId}
+        isOwner={props.isOwner}
         editingSpec={props.editingSpec}
         setEditingSpec={props.setEditingSpec}
         onBack={() => props.setSelectedId(null)}

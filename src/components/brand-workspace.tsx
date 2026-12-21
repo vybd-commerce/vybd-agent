@@ -331,6 +331,7 @@ function BrandWorkspaceView({ initial }: { initial: BrandState }) {
                   messages={state.messages}
                   authors={[...state.members, ...state.formerMessageAuthors]}
                   viewerId={state.viewerId}
+                  viewerRole={state.viewerRole}
                   onStartAutopilot={openAutopilot}
                   pendingUser={pendingUser}
                   streaming={streaming}
@@ -419,6 +420,8 @@ function BrandWorkspaceView({ initial }: { initial: BrandState }) {
             {tab === "jobs" && (
               <JobsTab
                 jobs={state.jobs}
+                viewerId={state.viewerId}
+                isOwner={state.viewerRole === "owner"}
                 selectedId={selectedJob}
                 setSelectedId={(id) => {
                   setSelectedJob(id);

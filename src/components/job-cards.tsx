@@ -47,7 +47,7 @@ export function JobStatusCard({ job, onView }: { job: JobView; onView: (id: stri
 }
 
 /** Quote card: title, deliverable, price, ETA, fulfiller, then Approve & start / Edit spec / Not yet. */
-export function QuoteCard({ job, onEditSpec }: { job: JobView; onEditSpec: (id: string) => void }) {
+export function QuoteCard({ job, onEditSpec, isOwner = true }: { job: JobView; onEditSpec: (id: string) => void; isOwner?: boolean }) {
   const [pending, start] = useTransition();
   const [error, setError] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
@@ -92,17 +92,25 @@ export function QuoteCard({ job, onEditSpec }: { job: JobView; onEditSpec: (id: 
           </div>
         </dl>
         <p className="mt-3 text-[12px] text-ink-3">
-          {job.priceCents === 0 ? "Free. Starts as soon as you approve." : "You pay only when you approve. Nothing is charged before."}
+          {isOwner
+            ? job.priceCents === 0
+              ? "Free. Starts as soon as you approve."
+              : "You pay only when you approve. Nothing is charged before."
+            : job.priceCents === 0
+              ? "Free. Only the brand owner can approve and start."
+              : "Only the brand owner can approve and pay for quotes."}
         </p>
       </div>
       <div className="flex flex-wrap items-center gap-2 border-t border-line px-4 py-3">
-        <button
-          onClick={approve}
-          disabled={pending}
-          className="h-8 rounded-full bg-accent px-3 text-[13px] font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-60"
-        >
-          {pending ? "Starting…" : awaitingPayment ? "Continue to payment" : "Approve & start"}
-        </button>
+        {isOwner && (
+          <button
+            onClick={approve}
+            disabled={pending}
+            className="h-8 rounded-full bg-accent px-3 text-[13px] font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-60"
+          >
+            {pending ? "Starting…" : awaitingPayment ? "Continue to payment" : "Approve & start"}
+          </button>
+        )}
         <button
           onClick={() => onEditSpec(job.id)}
           className="h-8 rounded-lg border border-line px-3 text-[13px] font-medium hover:bg-subtle"
@@ -115,19 +123,27 @@ export function QuoteCard({ job, onEditSpec }: { job: JobView; onEditSpec: (id: 
         >
           Not yet
         </button>
-        <button
-          onClick={() => start(async () => void (await cancelJobAction(job.id)))}
-          className="ml-auto text-[12px] text-ink-3 hover:text-ink-2"
-        >
-          Cancel quote
-        </button>
+        {isOwner && (
+          <button
+            onClick={() =>
+              start(async () => {
+                setError(null);
+                const res = await cancelJobAction(job.id);
+                if (!res.ok) setError(res.error);
+              })
+            }
+            className="ml-auto text-[12px] text-ink-3 hover:text-ink-2"
+          >
+            Cancel quote
+          </button>
+        )}
       </div>
       {error && <p className="border-t border-line px-4 py-2 text-[13px] text-danger">{error}</p>}
     </div>
   );
 }
 
-export function JobCard(props: { job: JobView; onView: (id: string) => void; onEditSpec: (id: string) => void }) {
-  if (props.job.status === "quoted") return <QuoteCard job={props.job} onEditSpec={props.onEditSpec} />;
+export function JobCard(props: { job: JobView; onView: (id: string) => void; onEditSpec: (id: string) => void; isOwner?: boolean }) {
+  if (props.job.status === "quoted") return <QuoteCard job={props.job} onEditSpec={props.onEditSpec} isOwner={props.isOwner} />;
   return <JobStatusCard job={props.job} onView={props.onView} />;
 }
