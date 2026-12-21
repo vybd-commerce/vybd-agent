@@ -350,14 +350,13 @@ export async function markJobPaid(jobId: string, paymentIntent: string | null, o
   if (outcome.kind === "refund") {
     if (paymentIntent && stripeConfigured()) {
       try {
-        await stripe().refunds.create(
-          {
-            payment_intent: paymentIntent,
-            reason: "requested_by_customer",
-            metadata: { jobId, staleSessionId: opts.sessionId ?? "" },
-          },
-          { idempotencyKey: `stale-refund-${jobId}-${opts.sessionId ?? paymentIntent}` },
-        );
+        // Omit a fixed idempotency key so a transient 5xx isn't replayed by Stripe for 24h;
+        // charge_already_refunded below handles retries if a prior attempt actually succeeded.
+        await stripe().refunds.create({
+          payment_intent: paymentIntent,
+          reason: "requested_by_customer",
+          metadata: { jobId, staleSessionId: opts.sessionId ?? "" },
+        });
       } catch (err) {
         if ((err as { code?: string })?.code === "charge_already_refunded") {
           return outcome.job;

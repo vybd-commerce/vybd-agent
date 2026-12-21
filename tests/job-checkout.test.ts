@@ -192,5 +192,10 @@ describe("job checkout & stale refund handling (mocked Stripe)", () => {
     await expect(markJobPaid("job-1", "pi_123", { sessionId: "cs_stale" })).resolves.toMatchObject({ id: "job-1", status: "quoted" });
     expect(state.events).toHaveLength(1);
     expect(stripeMock.refunds.create).toHaveBeenCalledTimes(2);
+    expect(stripeMock.refunds.create).toHaveBeenLastCalledWith({
+      payment_intent: "pi_123",
+      reason: "requested_by_customer",
+      metadata: { jobId: "job-1", staleSessionId: "cs_stale" },
+    });
   });
 });
