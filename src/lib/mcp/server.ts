@@ -298,5 +298,27 @@ Work on positioning for ${brand ? `my brand "${brand}"` : "my most recent brand"
     }),
   );
 
+  if (has("brand:read", "brand:write", "jobs:approve")) server.registerPrompt(
+    "run_naming",
+    {
+      title: "Generate & check brand names",
+      description: "Generate 8–12 name candidates grouped by direction with .com availability hints and category conflict checks (not legal advice).",
+      argsSchema: { brand: z.string().optional().describe("Brand name; defaults to the most recent") },
+    },
+    ({ brand }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `${preamble}
+
+Work on brand naming for ${brand ? `my brand "${brand}"` : "my most recent brand"}. Steps: list_brands, get_brand_brief (if it has no one-liner or customer yet, ask me first), quote_job with type naming, then approve_job (I approve). If the job returns researchTask, do that research yourself with web search and call submit_job_result. If it's rejected, fix and resubmit. Finish with the candidates grouped by direction, .com hints, conflict notes (clearly marked as not legal advice), your shortlist recommendation, and the web link. Don't overwrite the brief's nameDirections until I pick a shortlist.`,
+          },
+        },
+      ],
+    }),
+  );
+
   return server;
 }

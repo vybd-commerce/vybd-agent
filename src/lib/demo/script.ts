@@ -226,6 +226,89 @@ export const DEMO_POSITIONING = {
   ],
 };
 
+export const DEMO_NAMING = {
+  directions: [
+    {
+      name: "Calm botanical ritual",
+      rationale: "Feels warm and shelf-worthy rather than clinical or medicinal.",
+      candidates: [
+        {
+          name: "Stillroot",
+          rationale: "Pairs calm stillness with healthy hair roots.",
+          domainHint: { domain: "stillroot.com", status: "likely_available" as const, note: "No active hair-care brand or storefront found in search." },
+          conflictCheck: { status: "none_obvious" as const, note: "No obvious hair-care or scalp-oil brand found under this name." },
+        },
+        {
+          name: "Quiet Crown",
+          rationale: "Subtle reference to scalp care without hair-loss stigma.",
+          domainHint: { domain: "quietcrown.com", status: "uncertain" as const, note: "Domain appears parked with no active hair-care site." },
+          conflictCheck: { status: "none_obvious" as const, note: "No competing scalp or hair-care product found." },
+        },
+        {
+          name: "Soft Root",
+          rationale: "Gentle, approachable, and easy to remember.",
+          domainHint: { domain: "softroot.com", status: "likely_available" as const, note: "No active brand site found in search." },
+          conflictCheck: { status: "none_obvious" as const, note: "No obvious category conflict found." },
+        },
+      ],
+    },
+    {
+      name: "Refillable vessel",
+      rationale: "Highlights the glass-dropper refill ritual and daily habit.",
+      candidates: [
+        {
+          name: "Dewdrop Ritual",
+          rationale: "Evokes the glass dropper and gentle oil texture.",
+          domainHint: { domain: "dewdropritual.com", status: "likely_available" as const, note: "No active brand found for the exact domain." },
+          conflictCheck: { status: "possible_conflict" as const, note: "Several skincare products use 'Dewdrop' in product names.", sourceUrl: "https://www.sephora.com" },
+        },
+        {
+          name: "Velvet Drop",
+          rationale: "Sensory, lightweight feel rather than greasy oil.",
+          domainHint: { domain: "velvetdrop.com", status: "likely_taken" as const, note: "Domain resolves to an existing site." },
+          conflictCheck: { status: "possible_conflict" as const, note: "Used by unrelated beauty/cosmetic listings.", sourceUrl: "https://www.sephora.com" },
+        },
+        {
+          name: "Rootwell",
+          rationale: "Simple, grounded name combining roots and wellness.",
+          domainHint: { domain: "rootwell.com", status: "likely_taken" as const, note: "Active commercial site uses rootwell.com." },
+          conflictCheck: { status: "possible_conflict" as const, note: "Existing wellness/agriculture references found.", sourceUrl: "https://rootwell.com" },
+        },
+      ],
+    },
+    {
+      name: "Elevated heritage",
+      rationale: "Short, editorial names that fit giftable clean beauty.",
+      candidates: [
+        {
+          name: "Loom & Leaf",
+          rationale: "Editorial feel with plant-oil warmth.",
+          domainHint: { domain: "loomandleaf.com", status: "likely_taken" as const, note: "Used by an established home/mattress brand." },
+          conflictCheck: { status: "none_obvious" as const, note: "No hair-care conflict, though .com is taken in home goods." },
+        },
+        {
+          name: "Serein Oil",
+          rationale: "Means evening calm; fits a bedtime scalp ritual.",
+          domainHint: { domain: "sereinoil.com", status: "likely_available" as const, note: "No active brand found for sereinoil.com." },
+          conflictCheck: { status: "none_obvious" as const, note: "No obvious scalp-care conflict found." },
+        },
+        {
+          name: "Marrow & Moss",
+          rationale: "Grounded botanical pairing with strong shelf presence.",
+          domainHint: { domain: "marrowandmoss.com", status: "likely_available" as const, note: "No active brand found in search." },
+          conflictCheck: { status: "none_obvious" as const, note: "No obvious hair-care brand conflict found." },
+        },
+      ],
+    },
+  ],
+  recommendation: "Shortlist Stillroot, Serein Oil, or Soft Root first: all three have likely_available .com hints and no obvious hair-care category conflicts.",
+  disclaimer: "These .com availability hints and category conflict checks are from web search only and are not legal advice or a formal trademark clearance search.",
+  sources: [
+    { title: "Sephora", url: "https://www.sephora.com" },
+    { title: "Rootwell", url: "https://rootwell.com" },
+  ],
+};
+
 export const DEMO_REPORT = `# Brand research: scalp oil for thinning hair
 
 ## Market
