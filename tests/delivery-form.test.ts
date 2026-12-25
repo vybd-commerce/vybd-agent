@@ -65,4 +65,28 @@ describe("delivery form prefill from an agent draft", () => {
     expect(items).toHaveLength(2);
     expect(buildResult(form, {}, items, extras)).toEqual({ items: [{ name: "" }, { name: "" }] });
   });
+
+  it("supports nested dotted keys in itemFields", () => {
+    const nestedForm: DeliveryForm = {
+      listKey: "directions",
+      listLabel: "Directions",
+      itemFields: [
+        { key: "name", label: "Name" },
+        { key: "candidates.0.name", label: "Candidate 1" },
+        { key: "candidates.0.domainHint.domain", label: "Domain" },
+      ],
+      minItems: 1,
+      maxItems: 2,
+      extraFields: [],
+    };
+    const existing = {
+      directions: [{ name: "Calm", candidates: [{ name: "Stillroot", domainHint: { domain: "stillroot.com" } }] }],
+    };
+    const { items, extras } = prefill(nestedForm, existing);
+    expect(items[0].values).toEqual({ name: "Calm", "candidates.0.name": "Stillroot", "candidates.0.domainHint.domain": "stillroot.com" });
+    items[0].values["candidates.0.name"] = "Soft Root";
+    expect(buildResult(nestedForm, existing, items, extras)).toEqual({
+      directions: [{ name: "Calm", candidates: [{ name: "Soft Root", domainHint: { domain: "stillroot.com" } }] }],
+    });
+  });
 });

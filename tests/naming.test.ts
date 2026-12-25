@@ -74,7 +74,16 @@ describe("naming job type (R6)", () => {
     badDomain.directions[0].candidates[0].domainHint.domain = "https://stillroot.io";
     expect(def.resultSchema.safeParse(badDomain).success).toBe(false);
 
+    // topPicks must match actual candidates
+    expect(
+      def.resultSchema.safeParse({
+        ...DEMO_NAMING,
+        topPicks: ["DoesNotExist"],
+      }).success,
+    ).toBe(false);
+
     expect(def.deliveryForm.listKey).toBe("directions");
+    expect(def.deliveryForm.itemFields.some((f) => f.key === "candidates.0.name")).toBe(true);
   });
 
   it("drafts spec from brief nameDirections and builds prompt + host researchTask with claims", () => {
@@ -106,19 +115,24 @@ describe("naming job type (R6)", () => {
     expect(task.brief).toContain("Avoid clinical words");
   });
 
-  it("summarizes results with proposed brief shortlist edits and renders shortlist UI", () => {
-    const summary = naming.summarize(DEMO_NAMING, {});
+  it("summarizes results using topPicks, merges with existing brief names, excludes conflict_found chips, and renders shortlist UI", () => {
+    const summary = naming.summarize(DEMO_NAMING, { nameDirections: ["Custom Idea"] });
     expect(summary.content).toContain("9 names across 3 directions");
     expect(summary.content).toContain("not legal advice");
     expect(summary.proposedEdits?.[0]?.patch).toEqual({
-      nameDirections: ["Stillroot", "Quiet Crown", "Soft Root"],
+      nameDirections: ["Custom Idea", "Stillroot", "Serein Oil", "Soft Root"],
     });
 
-    // conflict_found candidates are excluded from topPicks when non-conflicting candidates exist
+    // conflict_found candidates are excluded from direction chips (and omitted if all conflict)
     const withConflict = structuredClone(DEMO_NAMING);
-    withConflict.directions[0].candidates[0].conflictCheck.status = "conflict_found" as never;
+    withConflict.directions[0].candidates.forEach((c) => {
+      c.conflictCheck.status = "conflict_found" as never;
+    });
+    withConflict.directions[1].candidates[0].conflictCheck.status = "conflict_found" as never;
     const conflictSummary = naming.summarize(withConflict, {});
-    expect((conflictSummary.proposedEdits?.[0]?.patch as { nameDirections: string[] }).nameDirections).not.toContain("Stillroot");
+    expect(conflictSummary.proposedEdits?.some((e) => e.label === "Shortlist Calm botanical ritual")).toBe(false);
+    const refillChip = conflictSummary.proposedEdits?.find((e) => e.label === "Shortlist Refillable vessel");
+    expect((refillChip?.patch as { nameDirections: string[] }).nameDirections).not.toContain("Dewdrop Ritual");
 
     const now = new Date("2026-12-21T00:00:00Z");
     const job: JobView = {

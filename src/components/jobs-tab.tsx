@@ -265,6 +265,7 @@ function NamingResultView({
   const nameByLower = new Map(
     result.directions.flatMap((d) => d.candidates.map((c) => [c.name.toLowerCase(), c.name] as const)),
   );
+  const otherBriefNames = (initialShortlist ?? []).filter((n) => !nameByLower.has(n.toLowerCase()));
   const matchedInitial = [...new Set((initialShortlist ?? []).map((n) => nameByLower.get(n.toLowerCase())).filter((n): n is string => Boolean(n)))];
   const initialKey = matchedInitial.join("\0");
   const [prevKey, setPrevKey] = useState(initialKey);
@@ -273,9 +274,10 @@ function NamingResultView({
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const dirty = shortlist.length !== matchedInitial.length || shortlist.some((n, i) => n !== matchedInitial[i]);
   if (initialKey !== prevKey) {
     setPrevKey(initialKey);
-    setShortlist(matchedInitial);
+    if (!dirty && !pending) setShortlist(matchedInitial);
   }
 
   const toggle = (name: string) => {
@@ -288,7 +290,7 @@ function NamingResultView({
   const saveShortlist = () => {
     if (!brandId || !canSave) return;
     start(async () => {
-      const res = await editBriefFieldAction(brandId, "nameDirections", shortlist);
+      const res = await editBriefFieldAction(brandId, "nameDirections", [...otherBriefNames, ...shortlist]);
       if (!res.ok) {
         setError(res.error);
         setSaved(false);
@@ -324,9 +326,10 @@ function NamingResultView({
                     <input
                       type="checkbox"
                       checked={checked}
+                      disabled={pending}
                       onChange={() => toggle(c.name)}
                       aria-label={`Shortlist ${c.name}`}
-                      className="mt-1 h-4 w-4 rounded border-line accent-accent"
+                      className="mt-1 h-4 w-4 rounded border-line accent-accent disabled:opacity-50"
                     />
                     <div className="min-w-0 flex-1">
                       <p className="font-medium">{c.name}</p>
@@ -584,6 +587,7 @@ function JobDetail({
             <PositioningResultView result={job.result as unknown as PositioningResult} />
           ) : job.type === "naming" ? (
             <NamingResultView
+              key={job.id}
               result={job.result as unknown as NamingResult}
               brandId={brandId}
               initialShortlist={nameDirections}

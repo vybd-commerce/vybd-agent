@@ -301,6 +301,7 @@ export const DEMO_NAMING = {
       ],
     },
   ],
+  topPicks: ["Stillroot", "Serein Oil", "Soft Root"],
   recommendation: "Shortlist Stillroot, Serein Oil, or Soft Root first: all three have likely_available .com hints and no obvious hair-care category conflicts.",
   disclaimer: "These .com availability hints and category conflict checks are from web search only and are not legal advice or a formal trademark clearance search.",
   sources: [

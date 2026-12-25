@@ -17,8 +17,9 @@ export async function runResearchAgent<Result>(opts: {
   submitTool: Anthropic.Beta.BetaTool;
   resultSchema: z.ZodType<Result>;
   progress: AgentRunHelpers["progress"];
+  maxSearches?: number;
 }): Promise<Result> {
-  const { name, system, prompt, submitTool, resultSchema, progress } = opts;
+  const { name, system, prompt, submitTool, resultSchema, progress, maxSearches = 15 } = opts;
   const client = anthropic();
   const messages: Anthropic.Beta.BetaMessageParam[] = [{ role: "user", content: prompt }];
   let searches = 0;
@@ -30,7 +31,7 @@ export async function runResearchAgent<Result>(opts: {
       ...FALLBACK_PARAMS,
       output_config: { effort: "medium" },
       system,
-      tools: [{ type: "web_search_20260209", name: "web_search", max_uses: 15 }, submitTool],
+      tools: [{ type: "web_search_20260209", name: "web_search", max_uses: maxSearches }, submitTool],
       messages,
     });
     const message = await stream.finalMessage();

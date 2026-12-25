@@ -37,7 +37,12 @@ export function prefill(form: DeliveryForm, existing: Obj): { items: Item[]; ext
   const list = Array.isArray(existing[form.listKey]) ? (existing[form.listKey] as Obj[]) : [];
   const items = list.map((r) => ({
     base: r,
-    values: Object.fromEntries(form.itemFields.map((f) => [f.key, r[f.key] == null ? "" : String(r[f.key])])),
+    values: Object.fromEntries(
+      form.itemFields.map((f) => {
+        const v = getPath(r, f.key);
+        return [f.key, v == null ? "" : String(v)];
+      }),
+    ),
   }));
   while (items.length < form.minItems) items.push(emptyItem(form));
   const extras = Object.fromEntries(
@@ -58,8 +63,8 @@ export function buildResult(form: DeliveryForm, existing: Obj, items: Item[], ex
       for (const f of form.itemFields) {
         const v = coerce(f, r.values[f.key] ?? "");
         // A cleared number is omitted, not null (z.coerce.number() would read null as 0).
-        if (v !== null) item[f.key] = v;
-        else delete item[f.key];
+        if (v !== null) setPath(item, f.key, v);
+        else unsetPath(item, f.key);
       }
       return item;
     }),

@@ -27,7 +27,7 @@ export async function runDemoTurn(opts: {
     return quote("customer_research", "On it. I'll research who buys, their pains in their words, and willingness to pay. Here's the quote.");
   if (/positioning (options|statements?|job)|(work on|run|research|explore|sharpen) (my |the |our )?positioning/.test(lower))
     return quote("positioning", "On it. I'll map how competitors position themselves and bring back three options with trade-offs. Here's the quote.");
-  if (/\bnaming\b|brand names?|name (ideas|candidates|directions|check|research)|research (my |our |brand )?names?/.test(lower))
+  if (/(?:work on|run|research|check|brainstorm|generate|explore|suggest) (?:my |our |the |brand )?names?\b|\bnaming (?:job|check)\b/.test(lower))
     return quote("naming", "On it. I'll group 8 to 12 name candidates by direction with .com hints and category conflict checks. Here's the quote.");
   if (/research/.test(lower)) return quote("brand_research", "Good call. Our research agents will work through the whole brief. Here's the quote.");
   if (/supplier/.test(lower)) return quote("find_suppliers", "A Vybd sourcing operator will vet 3 to 5 private-label suppliers. Here's the quote.");
