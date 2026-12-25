@@ -99,4 +99,25 @@ describe("demo interview", () => {
     expect(await quotedFor("start a positioning job")).toEqual(["positioning"]);
     expect(await quotedFor("premium positioning")).toEqual([]);
   });
+
+  it("quotes naming on explicit requests but not on bare mentions in interview answers", async () => {
+    const brand = await createBrand(ctx, { name: "Demo Naming" });
+    const quotedFor = async (text: string) => {
+      const quoted: unknown[] = [];
+      await runDemoTurn({
+        ctx,
+        brandId: brand.id,
+        text,
+        say: async () => {},
+        call: async (name, input) => {
+          if (name === "quote_job") quoted.push(input.type);
+        },
+      });
+      return quoted;
+    };
+    expect(await quotedFor("Check brand names")).toEqual(["naming"]);
+    expect(await quotedFor("run naming job")).toEqual(["naming"]);
+    expect(await quotedFor("No name ideas yet")).toEqual([]);
+    expect(await quotedFor("My brand name is Halo")).toEqual([]);
+  });
 });

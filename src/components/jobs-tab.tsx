@@ -1,9 +1,10 @@
 "use client";
 
 import { useState, useTransition } from "react";
-import { acceptJobAction, postJobMessageAction, updateJobSpecAction } from "@/app/actions";
+import { acceptJobAction, editBriefFieldAction, postJobMessageAction, updateJobSpecAction } from "@/app/actions";
 import type { CustomerResearchResult } from "@/lib/jobs/customer-research";
 import type { SuppliersResult } from "@/lib/jobs/find-suppliers";
+import type { NamingResult } from "@/lib/jobs/naming";
 import type { PositioningResult } from "@/lib/jobs/positioning";
 import type { JobView } from "@/lib/services/jobs";
 import { formatEta, formatPrice, jobStatusLine } from "./format";
@@ -240,6 +241,159 @@ function PositioningResultView({ result }: { result: PositioningResult }) {
   );
 }
 
+const DOMAIN_STATUS_LABEL = {
+  likely_available: ".com likely available",
+  likely_taken: ".com likely taken",
+  uncertain: ".com uncertain",
+} as const;
+
+const CONFLICT_STATUS_LABEL = {
+  none_obvious: "No obvious conflict",
+  possible_conflict: "Possible conflict",
+  conflict_found: "Conflict found",
+} as const;
+
+function NamingResultView({
+  result,
+  brandId,
+  initialShortlist,
+}: {
+  result: NamingResult;
+  brandId?: string;
+  initialShortlist?: string[];
+}) {
+  const nameByLower = new Map(
+    result.directions.flatMap((d) => d.candidates.map((c) => [c.name.toLowerCase(), c.name] as const)),
+  );
+  const otherBriefNames = (initialShortlist ?? []).filter((n) => !nameByLower.has(n.toLowerCase()));
+  const matchedInitial = [...new Set((initialShortlist ?? []).map((n) => nameByLower.get(n.toLowerCase())).filter((n): n is string => Boolean(n)))];
+  const initialKey = matchedInitial.join("\0");
+  const [prevKey, setPrevKey] = useState(initialKey);
+  const [shortlist, setShortlist] = useState<string[]>(matchedInitial);
+  const [pending, start] = useTransition();
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const dirty = shortlist.length !== matchedInitial.length || shortlist.some((n, i) => n !== matchedInitial[i]);
+  if (initialKey !== prevKey) {
+    setPrevKey(initialKey);
+    if (!dirty && !pending) setShortlist(matchedInitial);
+  }
+
+  const toggle = (name: string) => {
+    setSaved(false);
+    setShortlist((prev) => (prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name]));
+  };
+
+  const canSave = Boolean(brandId) && (shortlist.length > 0 || matchedInitial.length > 0);
+
+  const saveShortlist = () => {
+    if (!brandId || !canSave) return;
+    start(async () => {
+      const res = await editBriefFieldAction(brandId, "nameDirections", [...otherBriefNames, ...shortlist]);
+      if (!res.ok) {
+        setError(res.error);
+        setSaved(false);
+        return;
+      }
+      setError(null);
+      setSaved(true);
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-xl border border-line bg-subtle p-3 text-[12px] text-ink-2">
+        <p className="font-mono text-[11px] font-medium tracking-wide text-ink uppercase">Not legal advice</p>
+        <p className="mt-0.5">{result.disclaimer}</p>
+      </div>
+      <div className="rounded-xl border border-line p-3">
+        <p className="text-[12px] text-ink-3">Recommendation</p>
+        <p className="mt-0.5">{result.recommendation}</p>
+      </div>
+      {result.directions.map((d, di) => (
+        <div key={di} className="space-y-2">
+          <div>
+            <p className="font-medium">{d.name}</p>
+            <p className="text-[12px] text-ink-2">{d.rationale}</p>
+          </div>
+          <ul className="space-y-2">
+            {d.candidates.map((c, ci) => {
+              const checked = shortlist.includes(c.name);
+              return (
+                <li key={ci} className="rounded-xl border border-line p-3">
+                  <label className="flex cursor-pointer items-start gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={pending}
+                      onChange={() => toggle(c.name)}
+                      aria-label={`Shortlist ${c.name}`}
+                      className="mt-1 h-4 w-4 rounded border-line accent-accent disabled:opacity-50"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="font-medium">{c.name}</p>
+                      <p className="mt-0.5 text-[13px] text-ink-2">{c.rationale}</p>
+                      <div className="mt-2 flex flex-wrap gap-1.5 font-mono text-[11px]">
+                        <span className="rounded bg-subtle px-2 py-0.5 text-ink-2">
+                          {c.domainHint.domain}: {DOMAIN_STATUS_LABEL[c.domainHint.status]}
+                        </span>
+                        <span
+                          className={`rounded px-2 py-0.5 ${
+                            c.conflictCheck.status === "none_obvious"
+                              ? "bg-accent-soft text-accent-text"
+                              : "bg-subtle text-danger"
+                          }`}
+                        >
+                          {CONFLICT_STATUS_LABEL[c.conflictCheck.status]}
+                        </span>
+                      </div>
+                      <p className="mt-1.5 text-[12px] text-ink-3">{c.domainHint.note}</p>
+                      <p className="mt-0.5 text-[12px] text-ink-3">
+                        {c.conflictCheck.note}
+                        {c.conflictCheck.sourceUrl && (
+                          <>
+                            {" "}
+                            <SourceLink href={c.conflictCheck.sourceUrl}>(source)</SourceLink>
+                          </>
+                        )}
+                      </p>
+                    </div>
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ))}
+      {brandId && (
+        <div className="space-y-1.5">
+          <button
+            type="button"
+            disabled={pending || !canSave}
+            onClick={saveShortlist}
+            className="h-8 rounded-full bg-accent px-3 text-[13px] font-medium text-accent-ink disabled:opacity-50"
+          >
+            {pending ? "Saving…" : `Save shortlist to brief (${shortlist.length})`}
+          </button>
+          {saved && <p className="text-[12px] text-accent-text">Shortlist saved to brief.</p>}
+          {error && <p className="text-[12px] text-danger">{error}</p>}
+        </div>
+      )}
+      <div>
+        <p className="mb-2 text-[12px] text-ink-3">Sources ({result.sources.length})</p>
+        <ul className="space-y-1 text-[13px]">
+          {result.sources.map((s, i) => (
+            <li key={i}>
+              <SourceLink href={s.url}>{s.title}</SourceLink>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
 function SuppliersResultView({ result }: { result: SuppliersResult }) {
   return (
     <div className="space-y-3">
@@ -347,6 +501,8 @@ export function JobThread({ job, asOperator, viewerId }: { job: JobView; asOpera
 
 function JobDetail({
   job,
+  brandId,
+  nameDirections,
   viewerId,
   isOwner,
   editingSpec,
@@ -355,6 +511,8 @@ function JobDetail({
   onOpenSnapshot,
 }: {
   job: JobView;
+  brandId?: string;
+  nameDirections?: string[];
   viewerId: string;
   isOwner: boolean;
   editingSpec: boolean;
@@ -427,6 +585,13 @@ function JobDetail({
             <CustomerResearchResultView result={job.result as unknown as CustomerResearchResult} />
           ) : job.type === "positioning" ? (
             <PositioningResultView result={job.result as unknown as PositioningResult} />
+          ) : job.type === "naming" ? (
+            <NamingResultView
+              key={job.id}
+              result={job.result as unknown as NamingResult}
+              brandId={brandId}
+              initialShortlist={nameDirections}
+            />
           ) : job.type === "market_snapshot" ? (
             <button onClick={onOpenSnapshot} className="text-accent-text hover:underline">
               Open the snapshot
@@ -468,6 +633,8 @@ function JobDetail({
 
 export function JobsTab(props: {
   jobs: JobView[];
+  brandId?: string;
+  nameDirections?: string[];
   viewerId: string;
   isOwner: boolean;
   selectedId: string | null;
@@ -481,6 +648,8 @@ export function JobsTab(props: {
     return (
       <JobDetail
         job={selected}
+        brandId={props.brandId}
+        nameDirections={props.nameDirections}
         viewerId={props.viewerId}
         isOwner={props.isOwner}
         editingSpec={props.editingSpec}

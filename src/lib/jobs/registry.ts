@@ -2,6 +2,7 @@ import { brandResearch } from "./brand-research";
 import { customerResearch } from "./customer-research";
 import { findSuppliers } from "./find-suppliers";
 import { marketSnapshot } from "./market-snapshot";
+import { naming } from "./naming";
 import { positioning } from "./positioning";
 import type { JobStatus, JobTypeDef } from "./types";
 
@@ -9,11 +10,12 @@ export const JOB_TYPES = {
   market_snapshot: marketSnapshot,
   customer_research: customerResearch,
   positioning,
+  naming,
   find_suppliers: findSuppliers,
   brand_research: brandResearch,
 } as unknown as Record<string, JobTypeDef>;
 
-export type JobTypeKey = "market_snapshot" | "customer_research" | "positioning" | "find_suppliers" | "brand_research";
+export type JobTypeKey = "market_snapshot" | "customer_research" | "positioning" | "naming" | "find_suppliers" | "brand_research";
 export const JOB_TYPE_KEYS = Object.keys(JOB_TYPES) as JobTypeKey[];
 
 export function jobType(type: string): JobTypeDef {

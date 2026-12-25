@@ -420,6 +420,8 @@ function BrandWorkspaceView({ initial }: { initial: BrandState }) {
             {tab === "jobs" && (
               <JobsTab
                 jobs={state.jobs}
+                brandId={state.brand.id}
+                nameDirections={state.brief.fields.nameDirections ?? []}
                 viewerId={state.viewerId}
                 isOwner={state.viewerRole === "owner"}
                 selectedId={selectedJob}
